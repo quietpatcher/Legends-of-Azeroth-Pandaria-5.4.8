@@ -46,6 +46,7 @@ void BotLifeSetLfgGroupWing(Group const* group, uint32 dungeonId);   // (wing-ar
 #include "Playerbots.h"
 #include "ServerFacade.h"
 #include "QuestDef.h"
+#include "ReputationMgr.h"
 #include "Random.h"
 #include "RandomPlayerbotMgr.h"
 #include "Timer.h"
@@ -2530,7 +2531,17 @@ bool BotLifeMgr::UpdateBot(PlayerbotAI* botAI, uint32 /*elapsed*/)
     botAI->life.duelSeenAt = 0;
 
     if (!sRandomPlayerbotMgr->IsRandomBot(bot))
+    {
+        // A bot of a player (an alt, a bot added to the group) has no life of its own, but it repairs as its player does:
+        // at the repair vendor they stand at. Nothing else repaired it, its gear stayed broken next to the vendor.
+        uint32 const nowMs = getMSTime();
+        if (nowMs >= botAI->life.nextPlayerRepair)
+        {
+            botAI->life.nextPlayerRepair = nowMs + 10 * IN_MILLISECONDS;
+            RepairAtVendor(bot, 10.0f, 100);
+        }
         return false;
+    }
 
     BotLifeInfo& t = botAI->life;
     uint32 now = getMSTime();
@@ -2746,8 +2757,16 @@ bool BotLifeMgr::UpdateBot(PlayerbotAI* botAI, uint32 /*elapsed*/)
         return false;
     }
     if (botAI->HasRealPlayerMaster() && bot->IsAlive())
+    {
         if (Player* master = botAI->GetMaster())
             MasterQuestSync(bot, master, t, now);
+        // in the group of a player the bot repairs at the vendor they stand at, as the player does
+        if (now >= t.nextPlayerRepair)
+        {
+            t.nextPlayerRepair = now + 10 * IN_MILLISECONDS;
+            RepairAtVendor(bot, 10.0f, 100);
+        }
+    }
     // inside a 5-man dungeon a group with a real player does not wait for him - the tank bot
     // leads through the dungeon like a bot dungeon party (real players are not waited for), the other bots follow it
     // a healer of a dungeon finder group keeps the tank within reach and sight while the group
@@ -3069,6 +3088,20 @@ bool BotLifeMgr::UpdateBot(PlayerbotAI* botAI, uint32 /*elapsed*/)
         EnsureRiding(bot);
     }
 
+    // the 90 seconds after a travel hold cap are over: one line that says how far the walk came
+    if (t.travelCapAt && now >= t.ignoreTargetsUntil)
+    {
+        TC_LOG_INFO("playerbots", "BotLife {}: travel hold cap over after {} s, {} yd from the cap spot, at {:.0f} {:.0f} {:.0f} map {}, "
+            "state {}, dest {:.0f} {:.0f} {:.0f} map {} ({} yd), repair vendor {}, quest {}, fought since {}, alive {}",
+            bot->GetName(), (now - t.travelCapAt) / IN_MILLISECONDS,
+            bot->GetMapId() == t.travelCapMap ? int32(bot->GetExactDist2d(t.travelCapX, t.travelCapY)) : -1,
+            bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ(), bot->GetMapId(), uint32(t.state),
+            t.destX, t.destY, t.destZ, t.destMap,
+            t.hasDest && bot->GetMapId() == t.destMap ? int32(bot->GetExactDist(t.destX, t.destY, t.destZ)) : -1,
+            t.repairTrip ? t.repairVendor : 0, t.questId, int32(t.lastCombat - t.travelCapAt) > 0 ? 1 : 0, bot->IsAlive() ? 1 : 0);
+        t.travelCapAt = 0;
+    }
+
     // a creature whose fight was dropped as fruitless fights the bot again: out of its reach, or out of the area
     if (LeaveDroppedFight(bot, t, now))
         return true;
@@ -3127,11 +3160,39 @@ bool BotLifeMgr::UpdateBot(PlayerbotAI* botAI, uint32 /*elapsed*/)
         if (DoLoot(bot, t, now))
             return true;
 
+    // the end of a walk to a repair vendor: one look around, then back to what the bot was doing
+    if (t.repairTrip && t.state != BotLifeState::GO_GRIND)
+    {
+        t.repairTrip = false;
+        if (!RepairAtVendor(bot) && NeedsRepair(bot) && bot->IsAlive() && !bot->IsInCombat())
+        {
+            // The walk did not end at a vendor that repairs for this bot (no way there, another phase, the wrong
+            // reputation): the next walk goes to another one, and soon. Measured: four walkers walked to the same
+            // vendor every 30 minutes and stayed broken.
+            if (t.repairVendor)
+            {
+                if (t.repairFailed.size() >= 6)
+                    t.repairFailed.clear();
+                t.repairFailed.push_back(t.repairVendor);
+            }
+            t.nextRepairTrip = now + 3 * MINUTE * IN_MILLISECONDS;
+            if (_debug)
+                TC_LOG_INFO("playerbots", "BotLife {} (lvl {}): no repair at vendor {}, another one next ({} skipped)", bot->GetName(),
+                    uint32(bot->GetLevel()), t.repairVendor, t.repairFailed.size());
+        }
+        else if (!NeedsRepair(bot))
+            t.repairFailed.clear();
+        t.repairVendor = 0;
+        if (t.state == BotLifeState::AT_GRIND)
+            SetState(bot, t, BotLifeState::IDLE, now, 0);
+    }
+
     if (now >= t.nextBagCheck)
     {
         t.nextBagCheck = now + urand(45000, 75000);
         AcceptFromStarterItem(bot, t, now);
         ManageBags(bot, 4, true, &t);
+        RepairAtVendor(bot);   // a repair vendor happens to be near (a quest hub, the camp before a dungeon)
     }
 
     if (_rest && DoRest(bot, t, now))
@@ -3439,6 +3500,10 @@ void BotLifeMgr::Think(PlayerbotAI* botAI, BotLifeInfo& t, uint32 now)
 void BotLifeMgr::DecideNext(PlayerbotAI* botAI, BotLifeInfo& t, uint32 now)
 {
     Player* bot = botAI->GetBot();
+
+    // a walker stays in its area and makes no town visits: with gear to repair it walks to a repair vendor instead
+    if (!bot->GetGroup() && IsWalker(bot) && NeedsRepair(bot) && !RepairAtVendor(bot) && StartRepairTrip(bot, t, now))
+        return;
 
     // now and then a trip to town (sell, train, bank, auction house) - solo bots only
     if (_townVisits && !bot->GetGroup() && bot->GetLevel() >= 10 && !IsWalker(bot))
@@ -3925,16 +3990,99 @@ bool BotLifeMgr::PickTownSpot(Player* bot, BotLifeInfo& t, bool sameZone)
     return true;
 }
 
-bool BotLifeMgr::NeedsRepair(Player* bot) const
+bool BotLifeMgr::NeedsRepair(Player* bot, uint32 belowPct) const
 {
     for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
         if (Item* item = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
         {
             uint32 max = item->GetUInt32Value(ITEM_FIELD_MAX_DURABILITY);
-            if (max && item->GetUInt32Value(ITEM_FIELD_DURABILITY) * 5 < max)   // below 20%
+            if (max && uint64(item->GetUInt32Value(ITEM_FIELD_DURABILITY)) * 100 < uint64(max) * belowPct)
                 return true;
         }
     return false;
+}
+
+// A bot that stands at a repair vendor has its gear repaired there, as a player does: paid from its own purse, with the
+// reputation discount of that vendor. For the bots that make no town visits (walkers, members of a group) this is the
+// only repair; their gear stayed broken for good (no stats, no weapon imbue, every weapon ability refused).
+bool BotLifeMgr::RepairAtVendor(Player* bot, float range, uint32 belowPct)
+{
+    if (!bot->IsAlive() || bot->IsInCombat() || !NeedsRepair(bot, belowPct))
+        return false;
+    auto isVendor = [bot](Unit* u)
+    {
+        Creature* c = u->ToCreature();
+        // a vendor serves from neutral on (an unfriendly one does not talk to the player)
+        return c && c->IsAlive() && c->IsArmorer() && c->GetReactionTo(bot) >= REP_NEUTRAL && !c->GetCharmerGUID() && bot->CanSeeOrDetect(c);
+    };
+    std::list<Unit*> vendors;
+    Trinity::UnitListSearcher<decltype(isVendor)> searcher(bot, vendors, isVendor);
+    Cell::VisitAllObjects(bot, searcher, range);
+    if (vendors.empty())
+        return false;
+    Creature* vendor = vendors.front()->ToCreature();
+    uint64 const before = bot->GetMoney();
+    bot->DurabilityRepairAll(true, bot->GetReputationPriceDiscount(vendor), false);
+    if (NeedsRepair(bot, belowPct))
+        return false;   // cannot pay
+    Count(BLC_REPAIR);
+    if (_debug)
+        TC_LOG_INFO("playerbots", "BotLife {} (lvl {}): repaired at {} ({}) for {} copper", bot->GetName(), uint32(bot->GetLevel()),
+            vendor->GetName(), vendor->GetEntry(), before > bot->GetMoney() ? before - bot->GetMoney() : 0);
+    return true;
+}
+
+// A bot that makes no town visits walks to the nearest repair vendor of its map when its gear needs it. It travels as
+// to a grind spot; on arrival RepairAtVendor does the rest (UpdateBot).
+bool BotLifeMgr::StartRepairTrip(Player* bot, BotLifeInfo& t, uint32 now)
+{
+    if (now < t.nextRepairTrip)
+        return false;
+    t.nextRepairTrip = now + 30 * MINUTE * IN_MILLISECONDS;
+    if (bot->IsInCombat() || bot->GetMap()->Instanceable())
+        return false;
+    FactionTemplateEntry const* botFaction = bot->GetFactionTemplateEntry();
+    if (!botFaction)
+        return false;
+    BotLifeSpawn const* best = nullptr;
+    float bestDist = 1500.0f;
+    for (auto const& cs : _creatureSpawns)
+    {
+        CreatureTemplate const* ct = sObjectMgr->GetCreatureTemplate(cs.first);
+        if (!ct || !(ct->npcflag & UNIT_NPC_FLAG_REPAIR))
+            continue;
+        FactionTemplateEntry const* ft = sFactionTemplateStore.LookupEntry(ct->faction);
+        if (!ft || ft->IsHostileTo(*botFaction) || botFaction->IsHostileTo(*ft))
+            continue;
+        // A faction with a reputation serves from neutral on, whatever its template says: the Kurenai of Telaar are not
+        // hostile to a Horde template, but a Horde bot is hated there (two Horde walkers kept walking to Telaar).
+        if (FactionEntry const* faction = sFactionStore.LookupEntry(ft->faction))
+            if (faction->CanHaveReputation() && bot->GetReputationMgr().GetRank(faction) < REP_NEUTRAL)
+                continue;
+        if (std::find(t.repairFailed.begin(), t.repairFailed.end(), cs.first) != t.repairFailed.end())
+            continue;
+        for (BotLifeSpawn const& s : cs.second)
+        {
+            if (s.go || s.map != bot->GetMapId())
+                continue;
+            float const d = bot->GetExactDist(s.x, s.y, s.z);
+            if (d < bestDist)
+            {
+                bestDist = d;
+                best = &s;
+            }
+        }
+    }
+    if (!best)
+        return false;
+    SetState(bot, t, BotLifeState::GO_GRIND, now, 15 * MINUTE * IN_MILLISECONDS);
+    SetDest(t, best->map, best->x, best->y, best->z, 8.0f);
+    t.repairTrip = true;
+    t.repairVendor = best->entry;
+    if (_debug)
+        TC_LOG_INFO("playerbots", "BotLife {} (lvl {}): walks to repair vendor {} at {} {} {} ({} yd)", bot->GetName(),
+            uint32(bot->GetLevel()), best->entry, best->x, best->y, best->z, uint32(bestDist));
+    return true;
 }
 
 bool BotLifeMgr::StartTownVisit(Player* bot, BotLifeInfo& t, uint32 now)
@@ -4393,12 +4541,56 @@ bool BotLifeMgr::TravelBlockedByTarget(PlayerbotAI* botAI, BotLifeInfo& t, uint3
     if (!HasGrindTarget(botAI))
     {
         t.targetWaitSince = 0;
+        if (t.travelBlockedSince && now - t.travelBlockedLast > 60000)
+            t.travelBlockedSince = 0;   // a minute without targets: a new run
         return false;
     }
     if (!t.targetWaitSince)
         t.targetWaitSince = now;
+    Player* bot = botAI->GetBot();
+    // a run whose last hold is long ago (the bot was busy elsewhere in between) is over; right after a fight it goes on,
+    // so that fights of more than a minute do not start a new run every time. A state set after the last hold is a new
+    // trip: a bot that leaves its grind spot seconds after a fight there does not inherit the run of the way in.
+    if (t.travelBlockedSince && now - t.travelBlockedLast > 60000 &&
+        (now - t.lastCombat > 15000 || int32(t.stateSince - t.travelBlockedLast) > 0))
+        t.travelBlockedSince = 0;
+    // Measured 28-11: a druid on a repair trip stood 24 hours in a camp of Blackrock Invaders (level 52, 60 s respawn):
+    // a fight was always less than 15 s ago, so the walk never began, the trip timed out and the vendor went on the skip
+    // list with nothing wrong with it. A run of holds lasts 45 seconds at most.
+    if (!t.travelBlockedSince)
+    {
+        t.travelBlockedSince = now;
+        t.travelBlockedMap = bot->GetMapId();
+        t.travelBlockedX = bot->GetPositionX();
+        t.travelBlockedY = bot->GetPositionY();
+    }
+    if (now - t.travelBlockedSince >= 45000)
+    {
+        Unit* target = botAI->GetAiObjectContext()->GetValue<Unit*>("grind target")->Get();
+        TC_LOG_INFO("playerbots", "BotLife {} (lvl {}): travel hold cap after {} s of holds, {} yd moved meanwhile, ignores grind targets "
+            "for 90 s; at {:.0f} {:.0f} {:.0f} map {}, state {}, dest {:.0f} {:.0f} {:.0f} map {} ({} yd), repair vendor {}, quest {}, "
+            "grind target {} ({}), last fight {} s ago",
+            bot->GetName(), uint32(bot->GetLevel()), (now - t.travelBlockedSince) / IN_MILLISECONDS,
+            bot->GetMapId() == t.travelBlockedMap ? int32(bot->GetExactDist2d(t.travelBlockedX, t.travelBlockedY)) : -1,
+            bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ(), bot->GetMapId(), uint32(t.state),
+            t.destX, t.destY, t.destZ, t.destMap,
+            t.hasDest && bot->GetMapId() == t.destMap ? int32(bot->GetExactDist(t.destX, t.destY, t.destZ)) : -1,
+            t.repairTrip ? t.repairVendor : 0, t.questId, target ? target->GetName() : "-", target ? target->GetEntry() : 0,
+            t.lastCombat ? (now - t.lastCombat) / IN_MILLISECONDS : 0);
+        t.travelCapAt = now;
+        t.travelCapMap = bot->GetMapId();
+        t.travelCapX = bot->GetPositionX();
+        t.travelCapY = bot->GetPositionY();
+        t.travelBlockedSince = 0;
+        t.targetWaitSince = 0;
+        t.ignoreTargetsUntil = now + 90000;
+        return false;
+    }
     if (now - t.targetWaitSince < 15000 || now - t.lastCombat < 15000)
+    {
+        t.travelBlockedLast = now;
         return true;
+    }
     t.targetWaitSince = 0;
     t.ignoreTargetsUntil = now + 30000;
     return false;
@@ -10738,7 +10930,23 @@ void BotLifeMgr::BalanceLevels(uint32 /*now*/)
             noCandidate[over] = true;   // try the next over-full band
             continue;
         }
-        size_t const k = picks[urand(0, uint32(picks.size() - 1))];
+        size_t k = picks[urand(0, uint32(picks.size() - 1))];
+        // (to-do 265) a death knight that leaves the full band 80-89 restarts at 55-79 without experience. A random pick reset
+        // the ones at 83+ as often as the ones that had just arrived, so hardly any death knight got past 82. The death knight
+        // with the lowest level (then the least experience) goes instead; the ones further on stay and level on to 90.
+        bool const lowestFirst = over == 8 && from[k]->GetClass() == CLASS_DEATH_KNIGHT;
+        size_t const candidates = picks.size();
+        if (lowestFirst)
+            for (size_t const p : picks)
+            {
+                Player const* a = from[p];
+                Player const* b = from[k];
+                if (a->GetClass() != CLASS_DEATH_KNIGHT)
+                    continue;
+                if (a->GetLevel() < b->GetLevel()
+                    || (a->GetLevel() == b->GetLevel() && a->GetUInt32Value(PLAYER_FIELD_XP) < b->GetUInt32Value(PLAYER_FIELD_XP)))
+                    k = p;
+            }
         Player* bot = from[k];
         from.erase(from.begin() + k);
         int32 band = under;
@@ -10749,8 +10957,12 @@ void BotLifeMgr::BalanceLevels(uint32 /*now*/)
             level = band == 9 ? 90u : band == 5 ? urand(55, 59) : urand(uint32(band) * 10, uint32(band) * 10 + 9);
         }
         GET_PLAYERBOT_AI(bot)->life.relevelTo = uint8(level);
-        TC_LOG_INFO("playerbots", "LEVELBAL {} level {} -> {} (band {}: {} of {:.0f}, band {}: {} of {:.0f}, {} bots)", bot->GetName(),
-            uint32(bot->GetLevel()), level, over, count[over], target[over], band, count[band], target[band], total);
+        // the tail (class, experience, how the bot was picked) is there to count the effect of the pick from the log
+        TC_LOG_INFO("playerbots", "LEVELBAL {} level {} -> {} (band {}: {} of {:.0f}, band {}: {} of {:.0f}, {} bots), class {}, xp {}, "
+            "pick {} of {} free", bot->GetName(),
+            uint32(bot->GetLevel()), level, over, count[over], target[over], band, count[band], target[band], total,
+            uint32(bot->GetClass()), bot->GetUInt32Value(PLAYER_FIELD_XP),
+            lowestFirst ? "lowest death knight" : "random in the most numerous class", candidates);
         --count[over];
         ++count[band];
         if (bot->GetClass() < MAX_CLASSES)

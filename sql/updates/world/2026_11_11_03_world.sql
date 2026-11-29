@@ -1,6 +1,6 @@
 -- To-do 422 (quest 27201 Val'kyr Incursion, Andorhal, Horde phase): the 15 Lesser Val'kyr (45239) spawns hover 24-28 yd above
 -- the ground (guid 311845 even 42 yd). A ground player sees them but melee cannot reach them, so "not enough Val'kyr spawn".
--- Measured on the test server 11-11-2026 (teleport to each spawn, fall, .gps: ground z, see state/test_r1111c_20261111.md).
+-- Measured on the test server 11-11-2026 (internal notes).
 -- Retail: the Val'kyr float just above the street and are killed in melee (Wowhead quest 27201 comments). New z = ground + 3.
 -- Source: Wowhead quest=27201 / npc=45239; ground heights from the test server.
 -- Rollback: UPDATE `creature` SET `position_z`=CASE `guid` WHEN 311824 THEN 79.8938 WHEN 311825 THEN 81.938 WHEN 311826 THEN 84.6435

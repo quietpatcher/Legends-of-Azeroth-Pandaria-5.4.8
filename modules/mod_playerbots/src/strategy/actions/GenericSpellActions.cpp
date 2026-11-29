@@ -209,21 +209,40 @@ CastEnchantItemAction::CastEnchantItemAction(PlayerbotAI* botAI, std::string con
     range = botAI->GetRange("spell");
 }
 
+// The weapon a temporary weapon enchant goes on: the main hand first, then the off hand, the order the client uses for a
+// shaman imbue. A shield or a held item is not a weapon, and a weapon that already carries a temporary enchant is skipped.
+Item* CastEnchantItemAction::GetWeaponToEnchant()
+{
+    static uint8 const slots[] = { EQUIPMENT_SLOT_MAINHAND, EQUIPMENT_SLOT_OFFHAND };
+    for (uint8 slot : slots)
+    {
+        Item* item = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+        if (!item || item->IsBroken() || item->GetTemplate()->Class != ITEM_CLASS_WEAPON ||
+            item->GetTemplate()->SubClass == ITEM_SUBCLASS_WEAPON_FISHING_POLE)
+            continue;
+
+        if (!item->GetEnchantmentId(TEMP_ENCHANTMENT_SLOT))
+            return item;
+    }
+
+    return nullptr;
+}
+
+// "spell cast useful" always answers no for the weapon imbues (its item lookup was never ported), so the bots never
+// imbued a weapon and Unleash Elements had nothing to unleash. Useful means: there is a weapon without an imbue.
+bool CastEnchantItemAction::isUseful() { return GetWeaponToEnchant() != nullptr; }
+
 bool CastEnchantItemAction::isPossible()
 {
-    // if (!CastSpellAction::isPossible()) {
-
-    //     botAI->TellMasterNoFacing("Impossible: " + spell);
-    //     return false;
-    // }
-
     uint32 spellId = AI_VALUE2(uint32, "spell id", spell);
+    Item* item = GetWeaponToEnchant();
+    return spellId && item && botAI->CanCastSpell(spellId, bot, true, item);
+}
 
-    // bool ok = AI_VALUE2(Item*, "item for spell", spellId);
-    // Item* item = AI_VALUE2(Item*, "item for spell", spellId);
-    // botAI->TellMasterNoFacing("spell: " + spell + ", spell id: " + std::to_string(spellId) + " item for spell: " +
-    // std::to_string(ok));
-    return spellId && AI_VALUE2(Item*, "item for spell", spellId);
+bool CastEnchantItemAction::Execute(Event /*event*/)
+{
+    Item* item = GetWeaponToEnchant();
+    return item && botAI->CastSpell(spell, bot, item);
 }
 
 CastHealingSpellAction::CastHealingSpellAction(PlayerbotAI* botAI, std::string const spell, uint8 estAmount,

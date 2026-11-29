@@ -1,4 +1,4 @@
--- To-do 449 (quest NPCs without any spawn, TURN-IN BLOCKED list, state/missing_spawns/INDEX.md), part 2: Wowhead-only positions (no ref DB has these NPCs).
+-- To-do 449 (internal notes), part 2: Wowhead-only positions (no ref DB has these NPCs).
 -- Method: Wowhead g_mapperData (npc= page, 30-10-2026, MoP Classic 5.5 data, NOT identical to 5.4.8) percent coordinates converted to world x/y with the
 -- 5.4.8 WorldMapArea.dbc bounds (formula checked against the ref_sf Daxil position in 2026_10_30_02: 8 yd off). z = z of the nearest existing creature spawn in the same map
 -- (distance in brackets), because Wowhead gives no height. Orientation 0, standing still. Position inside a Wowhead cluster is approximate.

@@ -1,4 +1,4 @@
--- To-do 449 (quest NPCs without any spawn, TURN-IN BLOCKED list, state/missing_spawns/INDEX.md): spawn the quest enders that have no spawn in our world DB,
+-- To-do 449 (internal notes): spawn the quest enders that have no spawn in our world DB,
 -- so players can hand in the quest. One spawn per NPC unless a second position is known. Coordinates: ref DB position (comparison material), zone and
 -- spawn count checked against Wowhead (g_mapperData of npc= pages, 30-10-2026):
 --   43818 Maruut Stonebinder, Deepholm (map 646): ref_cpp + ref_alex agree (995.613 521.274 -49.2591 and 980.276 519.708 -49.3348); Wowhead 2 spawns (49.4,52.8) (49.6,53). Quests 26833, 26875.

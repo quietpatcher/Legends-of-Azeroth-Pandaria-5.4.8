@@ -2,7 +2,7 @@
 -- timed reset script 1540202 started by the completion was dropped by the evade, so she stayed on faction 232 without gossip.
 -- The reset now also runs directly on evade (as for Prospector Anvilward 15420): gossip/quest flag back, faction 1604,
 -- immune to NPCs again, phase 0. This also covers a try that ends without completion.
--- Source: own-client retest 07-11 (state/devtest_dev97j_20261105.md 'To-do 490 retest dev97t'), Server.log EVADEDIAG line;
+-- Source: own-client retest 07-11 (internal notes), Server.log EVADEDIAG line;
 -- the actions are those of ref_cpp action list 1540202.
 -- Rollback: DELETE FROM smart_scripts WHERE entryorguid = 15402 AND source_type = 0 AND id BETWEEN 9 AND 12;
 DELETE FROM `smart_scripts` WHERE `entryorguid` = 15402 AND `source_type` = 0 AND `id` BETWEEN 9 AND 12;

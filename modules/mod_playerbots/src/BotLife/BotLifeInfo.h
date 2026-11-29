@@ -45,6 +45,15 @@ struct BotLifeInfo
     uint32 lastCombat = 0;
     uint32 targetWaitSince = 0;      // since when a grind target keeps us from traveling
     uint32 ignoreTargetsUntil = 0;
+    uint32 travelBlockedSince = 0;   // first hold of this run of holds (a respawning pack never ends a fight)
+    uint32 travelBlockedLast = 0;    // last time a grind target held the walk
+    uint32 travelBlockedMap = 0;     // where that run began: the log line of the cap says how far the bot came meanwhile
+    float travelBlockedX = 0.0f;
+    float travelBlockedY = 0.0f;
+    uint32 travelCapAt = 0;          // the 45 second cap went off then and its 90 seconds are not reported yet (0 = none)
+    uint32 travelCapMap = 0;
+    float travelCapX = 0.0f;
+    float travelCapY = 0.0f;
 
     // travel
     bool hasDest = false;
@@ -199,6 +208,11 @@ struct BotLifeInfo
 
     // town visits
     uint32 nextTownVisit = 0;
+    uint32 nextRepairTrip = 0;       // a bot without town visits: earliest next walk to a repair vendor
+    bool repairTrip = false;         // on its way to a repair vendor (travels as to a grind spot)
+    uint32 repairVendor = 0;         // the vendor (creature entry) of that walk
+    std::vector<uint32> repairFailed; // vendors a walk did not reach or that did not serve the bot: skipped for the next walks
+    uint32 nextPlayerRepair = 0;     // a bot of a player: next look for a repair vendor at its side
     uint32 townWaitUntil = 0;
     bool townBusinessDone = false;
     // guild banker (walks guild vault - auctioneer - mailbox in the faction capital)

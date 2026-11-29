@@ -102,6 +102,10 @@ public:
         creators["hammer of justice on enemy healer"] = &PaladinTriggerFactoryInternal::tt_hammer_of_justice_on_enemy_healer;
         creators["hammer of justice on snare target"] = &PaladinTriggerFactoryInternal::tt_hammer_of_justice_on_snare_target;
         creators["seal"] = &PaladinTriggerFactoryInternal::seal;
+        creators["blessing of kings"] = &PaladinTriggerFactoryInternal::blessing_of_kings;
+        creators["blessing of kings on party"] = &PaladinTriggerFactoryInternal::blessing_of_kings_on_party;
+        creators["blessing of might"] = &PaladinTriggerFactoryInternal::blessing_of_might;
+        creators["blessing of might on party"] = &PaladinTriggerFactoryInternal::blessing_of_might_on_party;
     }
 private:
     static Trigger* tt_avenging_wrath(PlayerbotAI* botAI) { return new BoostTrigger(botAI, "avenging wrath"); }
@@ -110,6 +114,10 @@ private:
     static Trigger* tt_hammer_of_justice_on_enemy_healer(PlayerbotAI* botAI) { return new InterruptEnemyHealerTrigger(botAI, "hammer of justice"); }
     static Trigger* tt_hammer_of_justice_on_snare_target(PlayerbotAI* botAI) { return new SnareTargetTrigger(botAI, "hammer of justice"); }
     static Trigger* seal(PlayerbotAI* botAI) { return new SealTrigger(botAI); }
+    static Trigger* blessing_of_kings(PlayerbotAI* botAI) { return new BlessingOfKingsTrigger(botAI); }
+    static Trigger* blessing_of_kings_on_party(PlayerbotAI* botAI) { return new BlessingOfKingsOnPartyTrigger(botAI); }
+    static Trigger* blessing_of_might(PlayerbotAI* botAI) { return new BlessingOfMightTrigger(botAI); }
+    static Trigger* blessing_of_might_on_party(PlayerbotAI* botAI) { return new BlessingOfMightOnPartyTrigger(botAI); }
 };
 
 // MoP actions missing from the port (spell names must match the MoP client exactly)
@@ -139,6 +147,8 @@ public:
 
         creators["blessing of might"] = &PaladinAiObjectContextInternal::blessing_of_might;
         creators["blessing of kings"] = &PaladinAiObjectContextInternal::blessing_of_kings;
+        creators["blessing of kings on party"] = &PaladinAiObjectContextInternal::blessing_of_kings_on_party;
+        creators["blessing of might on party"] = &PaladinAiObjectContextInternal::blessing_of_might_on_party;
 
         creators["divine storm"] = &PaladinAiObjectContextInternal::divine_storm;
         creators["redemption"] = &PaladinAiObjectContextInternal::redemption;

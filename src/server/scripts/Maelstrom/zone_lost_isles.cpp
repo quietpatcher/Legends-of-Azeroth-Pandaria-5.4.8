@@ -207,7 +207,7 @@ namespace MinerTroubles
     };
 
     // the spot of the last miner next to Foreman Dampwick, the first cave painting, the mouth of the cavern
-    Position const MinerStart   = { 499.92f, 2970.43f, 7.87f, 4.80f };
+    Position const MinerStart   = { 492.4184f, 2976.321f, 8.040207f, 4.80f };
     Position const CavePainting = { 567.0f,  2947.0f,  3.0f,  0.0f };
     Position const CavernMouth  = { 522.0f,  2967.0f,  8.0f,  0.0f };
 
@@ -220,6 +220,57 @@ namespace MinerTroubles
         { 668.467f, 2949.86f, -0.03f, 0.0f }
     };
     uint32 const DepositCount = sizeof(Deposits) / sizeof(Deposits[0]);
+
+    // explicit way points per leg, taken from the walkable navmesh (map 648): leg 1 runs from the start along the ledge to
+    // (512.7, 2966.8) and through the cavern mouth, never over the beach or the sea; each leg then ends on its deposit
+    // leg 1, up to deposit 1
+    Position const Leg1[] =
+    {
+        { 512.00f, 2976.13f, 8.59f, 0.0f },
+        { 512.67f, 2966.80f, 10.06f, 0.0f },
+        { 526.00f, 2963.87f, 8.19f, 0.0f },
+        { 557.47f, 2932.93f, 1.62f, 0.0f },
+        { 565.20f, 2933.33f, 1.09f, 0.0f },
+        { 578.53f, 2957.20f, -1.31f, 0.0f },
+        { 587.87f, 2961.73f, -2.38f, 0.0f },
+        { 594.67f, 2960.00f, -3.44f, 0.0f },
+        { 592.40f, 2944.00f, -6.38f, 0.0f },
+        { 579.47f, 2918.93f, -6.24f, 0.0f }
+    };
+    // leg 2, up to deposit 2
+    Position const Leg2[] =
+    {
+        { 577.73f, 2884.93f, -7.71f, 0.0f },
+        { 592.53f, 2886.40f, -6.51f, 0.0f },
+        { 597.33f, 2893.47f, -6.24f, 0.0f }
+    };
+    // leg 3, up to deposit 3
+    Position const Leg3[] =
+    {
+        { 597.33f, 2893.47f, -6.24f, 0.0f },
+        { 592.53f, 2886.40f, -6.51f, 0.0f },
+        { 599.60f, 2880.00f, -5.98f, 0.0f },
+        { 600.13f, 2870.53f, -5.71f, 0.0f },
+        { 610.80f, 2858.67f, -6.24f, 0.0f }
+    };
+    // leg 4, up to deposit 4
+    Position const Leg4[] =
+    {
+        { 612.93f, 2880.27f, -4.78f, 0.0f },
+        { 625.73f, 2901.33f, -2.51f, 0.0f },
+        { 629.33f, 2922.67f, -0.51f, 0.0f },
+        { 652.80f, 2934.27f, 1.62f, 0.0f },
+        { 661.33f, 2935.47f, 0.16f, 0.0f }
+    };
+
+    struct LegPath { Position const* points; uint32 count; };
+    LegPath const Legs[] =
+    {
+        { Leg1, sizeof(Leg1) / sizeof(Leg1[0]) },
+        { Leg2, sizeof(Leg2) / sizeof(Leg2[0]) },
+        { Leg3, sizeof(Leg3) / sizeof(Leg3[0]) },
+        { Leg4, sizeof(Leg4) / sizeof(Leg4[0]) }
+    };
 
     void SummonMiner(Player* player)
     {
@@ -249,8 +300,10 @@ struct npc_lost_isles_frightened_miner : public ScriptedAI
             return;
 
         _playerGUID = player->GetGUID();
-        // one of the goblins: the monkeys go for him
-        me->SetFaction(player->GetFaction());
+        // keeps being updated while he walks away from the goblin
+        me->setActive(true);
+        // keeps the template faction (35, friendly to all): the Smart Mining Monkeys (faction 14) leave him alone, as in
+        // the ref escort; taking the goblin's faction made them attack and kill the unescorted miner at deposit 1
         me->SetReactState(REACT_PASSIVE);
         me->SetWalk(false);
 
@@ -263,9 +316,17 @@ struct npc_lost_isles_frightened_miner : public ScriptedAI
         }
     }
 
-    void JustDied(Unit* /*killer*/) override
+    void JustDied(Unit* killer) override
     {
+        TC_LOG_INFO("scripts", "Miner Troubles: miner died in state {} (leg {}) at ({:.1f}, {:.1f}, {:.1f}), killer {}", uint32(_state), _deposit + 1,
+            me->GetPositionX(), me->GetPositionY(), me->GetPositionZ(), killer ? killer->GetName() : "none");
         DespawnCart();
+    }
+
+    void OnDespawn() override
+    {
+        TC_LOG_INFO("scripts", "Miner Troubles: miner despawned in state {} (leg {}) at ({:.1f}, {:.1f}, {:.1f}), alive {}", uint32(_state), _deposit + 1,
+            me->GetPositionX(), me->GetPositionY(), me->GetPositionZ(), me->IsAlive());
     }
 
     // no running back to Foreman Dampwick after a monkey: he goes on with his work
@@ -284,9 +345,11 @@ struct npc_lost_isles_frightened_miner : public ScriptedAI
             _checkTimer = 500;
 
             Player* player = ObjectAccessor::GetPlayer(*me, _playerGUID);
+            _legTime += 500;
             if (_state != MinerTroubles::STATE_LEAVE && (!player || player->GetQuestStatus(MinerTroubles::QUEST_MINER_TROUBLES) != QUEST_STATUS_INCOMPLETE))
             {
                 // the quest was dropped or the goblin is gone
+                TC_LOG_INFO("scripts", "Miner Troubles: leg {} despawn, {} (state {})", _deposit + 1, player ? "quest no longer incomplete" : "goblin not found", uint32(_state));
                 DespawnCart();
                 me->DespawnOrUnsummon();
                 return;
@@ -327,10 +390,12 @@ struct npc_lost_isles_frightened_miner : public ScriptedAI
                 else
                 {
                     Talk(MinerTroubles::SAY_LEAVE_DEPOSIT, player);
+                    TC_LOG_INFO("scripts", "Miner Troubles: leg {} mining done, going on to leg {}", _deposit, _deposit + 1);
                     StartLeg();
                 }
                 break;
             case MinerTroubles::STATE_LEAVE:
+                TC_LOG_INFO("scripts", "Miner Troubles: all deposits done, miner leaves the cavern and despawns");
                 DespawnCart();
                 me->DespawnOrUnsummon();
                 _timer = 60000;
@@ -345,7 +410,17 @@ private:
     {
         _state = MinerTroubles::STATE_MOVE;
         _timer = MinerTroubles::LEG_TIME_MAX;
-        me->GetMotionMaster()->MovePoint(MinerTroubles::POINT_DEPOSIT, MinerTroubles::Deposits[_deposit]);
+        _wp = 0;
+        _legTime = 0;
+        TC_LOG_INFO("scripts", "Miner Troubles: leg {} start at ({:.1f}, {:.1f}, {:.1f}), {} way points", _deposit + 1, me->GetPositionX(), me->GetPositionY(), me->GetPositionZ(), MinerTroubles::Legs[_deposit].count);
+        MoveOn();
+    }
+
+    // next way point of the leg, the deposit itself after the last one
+    void MoveOn()
+    {
+        MinerTroubles::LegPath const& leg = MinerTroubles::Legs[_deposit];
+        me->GetMotionMaster()->MovePoint(MinerTroubles::POINT_DEPOSIT, _wp < leg.count ? leg.points[_wp] : MinerTroubles::Deposits[_deposit]);
     }
 
     void Walk(Player* player)
@@ -358,12 +433,25 @@ private:
 
         if (me->GetExactDist2d(&MinerTroubles::Deposits[_deposit]) < 4.0f)
             StartMining(player);
-        else if (!me->isMoving())
-            me->GetMotionMaster()->MovePoint(MinerTroubles::POINT_DEPOSIT, MinerTroubles::Deposits[_deposit]);
+        else
+        {
+            MinerTroubles::LegPath const& leg = MinerTroubles::Legs[_deposit];
+            if (_wp < leg.count && me->GetExactDist2d(&leg.points[_wp]) < 2.5f)
+            {
+                TC_LOG_DEBUG("scripts", "Miner Troubles: leg {} way point {}/{} reached at ({:.1f}, {:.1f}, {:.1f})", _deposit + 1, _wp + 1, leg.count, me->GetPositionX(), me->GetPositionY(), me->GetPositionZ());
+                ++_wp;
+                MoveOn();
+            }
+            else if (!me->isMoving())
+                MoveOn();
+        }
     }
 
     void StartMining(Player* player)
     {
+        float const left = me->GetExactDist2d(&MinerTroubles::Deposits[_deposit]);
+        TC_LOG_INFO("scripts", "Miner Troubles: leg {} {} at ({:.1f}, {:.1f}, {:.1f}) after {} ms, {:.1f} yd from the deposit", _deposit + 1,
+            left < 4.0f ? "end" : "TIMEOUT", me->GetPositionX(), me->GetPositionY(), me->GetPositionZ(), _legTime, left);
         _state = MinerTroubles::STATE_MINE;
         _timer = MinerTroubles::MINE_TIME;
         me->GetMotionMaster()->Clear();
@@ -393,6 +481,8 @@ private:
     ObjectGuid _cartGUID;
     uint8 _state;
     uint32 _deposit;
+    uint32 _wp = 0;
+    uint32 _legTime = 0;
     uint32 _timer;
     uint32 _checkTimer;
     bool _saidPaintings;
@@ -515,6 +605,527 @@ class spell_lost_isles_warchiefs_revenge_accept : public SpellScript
     }
 };
 
+/*######
+## Quest 14236: Weed Whacker
+##
+## The Weed Whacker (item 49108, spell 68211) is a toggle: the dummy effect starts the Weed Whacker aura (68212) while
+## the quest is incomplete and removes it with the next use. The aura sets the channel vehicle (493), links the buff
+## 68824 and ticks 68213 (200 damage and a short knock back in 7 yards) every 500 ms; the plants (Poison Spitter 35896,
+## Strangle Vine 35995) carry kill credit 35897 for the objective "Deadly Jungle Plants mowed down".
+######*/
+
+namespace WeedWhacker
+{
+    enum
+    {
+        QUEST_WEED_WHACKER              = 14236,
+        SPELL_WEED_WHACKER_AURA         = 68212,
+        SPELL_WEED_WHACKER_BUFF         = 68824
+    };
+}
+
+// 68211 Weed Whacker: toggles the Weed Whacker aura
+class spell_lost_isles_weed_whacker : public SpellScript
+{
+    PrepareSpellScript(spell_lost_isles_weed_whacker);
+
+    void HandleDummy(SpellEffIndex effIndex)
+    {
+        PreventHitDefaultEffect(effIndex);
+
+        Player* player = GetCaster()->ToPlayer();
+        if (!player)
+            return;
+
+        if (player->HasAura(WeedWhacker::SPELL_WEED_WHACKER_AURA))
+        {
+            player->RemoveAurasDueToSpell(WeedWhacker::SPELL_WEED_WHACKER_AURA);
+            player->RemoveAurasDueToSpell(WeedWhacker::SPELL_WEED_WHACKER_BUFF);
+            return;
+        }
+
+        if (player->GetQuestStatus(WeedWhacker::QUEST_WEED_WHACKER) != QUEST_STATUS_INCOMPLETE)
+            return;
+
+        player->CastSpell(player, WeedWhacker::SPELL_WEED_WHACKER_AURA, true);
+        player->CastSpell(player, WeedWhacker::SPELL_WEED_WHACKER_BUFF, true);
+    }
+
+    void Register() override
+    {
+        OnEffectHitTarget += SpellEffectFn(spell_lost_isles_weed_whacker::HandleDummy, EFFECT_0, SPELL_EFFECT_DUMMY);
+    }
+};
+
+/*######
+## Quest 25110: Kaja'Cola Gives You IDEAS! (TM)
+##
+## The reward spell 73604 summons Assistant Greely (39199) as a guardian of the player (73603) and starts the aura
+## 73607, which the zone casts again while the quest is rewarded (spell_area). The aura triggers the dummy 73631 on
+## the Assistant Greely who stands in the Gallywix Labor Mine (38124, 12 yards): a player who has lost his own
+## assistant (logout, death) gets her back there. She gives and takes the follow-up quests 25122 and 25123.
+######*/
+
+namespace KajaColaGivesYouIdeas
+{
+    enum
+    {
+        QUEST_KAJA_COLA_GIVES_YOU_IDEAS = 25110,
+        NPC_ASSISTANT_GREELY_SUMMON     = 39199,
+        SPELL_SUMMON_ASSISTANT_GREELY   = 73603
+    };
+}
+
+// 73631 Kaja'Cola Gives You IDEAS! (TM): Dummy To Assistant Greely
+class spell_kcgyi_assistant_greely : public SpellScript
+{
+    PrepareSpellScript(spell_kcgyi_assistant_greely);
+
+    void HandleDummy(SpellEffIndex effIndex)
+    {
+        PreventHitDefaultEffect(effIndex);
+
+        Player* player = GetCaster() ? GetCaster()->ToPlayer() : nullptr;
+        if (!player || !player->IsAlive() || !GetHitUnit())
+            return;
+
+        if (player->GetQuestStatus(KajaColaGivesYouIdeas::QUEST_KAJA_COLA_GIVES_YOU_IDEAS) != QUEST_STATUS_REWARDED)
+            return;
+
+        // one assistant per player: the dummy may hit more than once, the summon is made at the first hit
+        std::list<Creature*> minions;
+        player->GetAllMinionsByEntry(minions, KajaColaGivesYouIdeas::NPC_ASSISTANT_GREELY_SUMMON);
+        if (!minions.empty())
+            return;
+
+        player->CastSpell(player, KajaColaGivesYouIdeas::SPELL_SUMMON_ASSISTANT_GREELY, true);
+    }
+
+    void Register() override
+    {
+        OnEffectHitTarget += SpellEffectFn(spell_kcgyi_assistant_greely::HandleDummy, EFFECT_0, SPELL_EFFECT_DUMMY);
+    }
+};
+
+/*######
+## Quest 25251: Final Confrontation
+##
+## Thrall (39594) fights Trade Prince Gallywix (39582) on the terrace at the Gallywix Docks; the goblin arrives in the
+## Ultimate Footbomb Uniform (39598) and helps. Thrall alone does not bring the Trade Prince down. Once a goblin has
+## joined, Gallywix uses his spells and gives up instead of dying: the goblins who fought get the credit, he talks it
+## out with Thrall and leaves. The reward spell 74916 takes the goblin out of the uniform.
+######*/
+
+namespace FinalConfrontation
+{
+    enum
+    {
+        QUEST_FINAL_CONFRONTATION       = 25251,
+        NPC_THRALL                      = 39594,
+        NPC_FOOTBOMB_UNIFORM            = 39598,
+
+        SPELL_CALL_A_MEETING            = 81000,
+        SPELL_DOWNSIZING                = 74003,
+        SPELL_REVENUE_STREAM            = 74005,
+        SPELL_UNLOAD_TOXIC_ASSETS       = 74000,
+        SPELL_YOURE_FIRED               = 74004,
+
+        FACTION_FRIENDLY                = 35,
+
+        // Trade Prince Gallywix
+        SAY_REVENUE_STREAM_1            = 0,
+        SAY_AGGRO                       = 1,
+        SAY_REVENUE_STREAM_2            = 2,
+        SAY_TRAITOR                     = 3,
+        SAY_TOXIC_ASSETS_1              = 4,
+        SAY_DOWNSIZING_1                = 5,
+        SAY_TOXIC_ASSETS_2              = 6,
+        SAY_DOWNSIZING_2                = 7,
+        SAY_UNCLE                       = 8,
+        SAY_BEATEN                      = 9,
+        SAY_YOUR_GOBLIN                 = 10,
+        SAY_AS_YOU_SAY                  = 11,
+
+        // Thrall
+        SAY_THRALL_THINKS               = 0,
+        SAY_THRALL_REMAIN               = 1,
+        SAY_THRALL_REPRESENTATIVE       = 2,
+        SAY_THRALL_NEW_HOME             = 3,
+
+        EVENT_DOWNSIZING                = 1,
+        EVENT_REVENUE_STREAM,
+        EVENT_UNLOAD_TOXIC_ASSETS,
+        EVENT_YOURE_FIRED,
+        EVENT_CALL_A_MEETING,
+        EVENT_OUTRO_BEATEN,
+        EVENT_OUTRO_YOUR_GOBLIN,
+        EVENT_OUTRO_THRALL_THINKS,
+        EVENT_OUTRO_THRALL_REMAIN,
+        EVENT_OUTRO_THRALL_REPRESENTATIVE,
+        EVENT_OUTRO_THRALL_NEW_HOME,
+        EVENT_OUTRO_AS_YOU_SAY,
+        EVENT_OUTRO_LEAVE,
+
+        CHECK_TIME                      = 1000
+    };
+
+    const float YELL_RANGE = 45.0f;
+    const float FIGHT_RANGE = 60.0f;
+}
+
+struct npc_lost_isles_gallywix_final : public ScriptedAI
+{
+    npc_lost_isles_gallywix_final(Creature* creature) : ScriptedAI(creature),
+        _engaged(false), _surrendered(false), _surrenderPending(false), _yelled(false), _checkTimer(FinalConfrontation::CHECK_TIME) { }
+
+    void Reset() override
+    {
+        _events.Reset();
+        _engaged = false;
+        _surrendered = false;
+        _surrenderPending = false;
+        _yelled = false;
+        _checkTimer = FinalConfrontation::CHECK_TIME;
+        me->RestoreFaction();
+        me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_PC | UNIT_FLAG_IMMUNE_TO_NPC);
+        me->SetReactState(REACT_AGGRESSIVE);
+    }
+
+    void MoveInLineOfSight(Unit* who) override
+    {
+        if (_surrendered)
+            return;
+
+        ScriptedAI::MoveInLineOfSight(who);
+    }
+
+    void DamageTaken(Unit* attacker, uint32& damage) override
+    {
+        if (_surrendered)
+        {
+            damage = 0;
+            return;
+        }
+
+        if (!_engaged && attacker && attacker != me)
+            if (Player* player = attacker->GetCharmerOrOwnerPlayerOrPlayerItself())
+                Engage(player);
+
+        // Thrall alone does not bring him down
+        if (!_engaged)
+        {
+            damage = 0;
+            return;
+        }
+
+        if (damage >= me->GetHealth())
+        {
+            // he gives up instead of dying; the rest follows at the next update, outside the damage handling
+            damage = me->GetHealth() > 1 ? me->GetHealth() - 1 : 0;
+            _surrendered = true;
+            _surrenderPending = true;
+        }
+    }
+
+    void EnterEvadeMode(EvadeReason why) override
+    {
+        if (_surrendered)
+            return;
+
+        ScriptedAI::EnterEvadeMode(why);
+    }
+
+    void UpdateAI(uint32 diff) override
+    {
+        if (_surrenderPending)
+        {
+            _surrenderPending = false;
+            Surrender();
+        }
+
+        if (_surrendered)
+        {
+            // a spell that was already under way may have put him back in combat
+            if (me->IsInCombat())
+                StopFighting();
+
+            _events.Update(diff);
+            while (uint32 eventId = _events.ExecuteEvent())
+                Outro(eventId);
+            return;
+        }
+
+        if (_checkTimer <= diff)
+        {
+            _checkTimer = FinalConfrontation::CHECK_TIME;
+            Check();
+        }
+        else
+            _checkTimer -= diff;
+
+        if (!UpdateVictim())
+            return;
+
+        if (_engaged)
+        {
+            _events.Update(diff);
+
+            if (me->HasUnitState(UNIT_STATE_CASTING))
+                return;
+
+            if (uint32 eventId = _events.ExecuteEvent())
+            {
+                Unit* victim = me->GetVictim();
+                switch (eventId)
+                {
+                    case FinalConfrontation::EVENT_DOWNSIZING:
+                        Talk(urand(0, 1) ? FinalConfrontation::SAY_DOWNSIZING_1 : FinalConfrontation::SAY_DOWNSIZING_2, victim);
+                        DoCastVictim(FinalConfrontation::SPELL_DOWNSIZING);
+                        _events.ScheduleEvent(FinalConfrontation::EVENT_DOWNSIZING, urand(32000, 36000));
+                        break;
+                    case FinalConfrontation::EVENT_REVENUE_STREAM:
+                        Talk(urand(0, 1) ? FinalConfrontation::SAY_REVENUE_STREAM_1 : FinalConfrontation::SAY_REVENUE_STREAM_2, victim);
+                        DoCastVictim(FinalConfrontation::SPELL_REVENUE_STREAM);
+                        _events.ScheduleEvent(FinalConfrontation::EVENT_REVENUE_STREAM, urand(20000, 35000));
+                        break;
+                    case FinalConfrontation::EVENT_UNLOAD_TOXIC_ASSETS:
+                        Talk(urand(0, 1) ? FinalConfrontation::SAY_TOXIC_ASSETS_1 : FinalConfrontation::SAY_TOXIC_ASSETS_2, victim);
+                        DoCastVictim(FinalConfrontation::SPELL_UNLOAD_TOXIC_ASSETS);
+                        _events.ScheduleEvent(FinalConfrontation::EVENT_UNLOAD_TOXIC_ASSETS, urand(25000, 40000));
+                        break;
+                    case FinalConfrontation::EVENT_YOURE_FIRED:
+                        DoCastVictim(FinalConfrontation::SPELL_YOURE_FIRED);
+                        _events.ScheduleEvent(FinalConfrontation::EVENT_YOURE_FIRED, urand(17000, 20000));
+                        break;
+                    case FinalConfrontation::EVENT_CALL_A_MEETING:
+                        DoCastAOE(FinalConfrontation::SPELL_CALL_A_MEETING);
+                        _events.ScheduleEvent(FinalConfrontation::EVENT_CALL_A_MEETING, urand(30000, 40000));
+                        break;
+                    default:
+                        break;
+                }
+                return;
+            }
+        }
+
+        DoMeleeAttackIfReady();
+    }
+
+private:
+    Creature* GetThrall() const
+    {
+        return me->FindNearestCreature(FinalConfrontation::NPC_THRALL, FinalConfrontation::FIGHT_RANGE, true);
+    }
+
+    // a goblin, his uniform or anything else of his that is on the threat list and still around
+    bool HasGoblinAttacker() const
+    {
+        for (ThreatReference const* ref : me->GetThreatManager().GetUnsortedThreatList())
+            if (Unit* victim = ref->GetVictim())
+                if (victim->IsAlive() && victim->GetCharmerOrOwnerPlayerOrPlayerItself() && me->IsWithinDistInMap(victim, FinalConfrontation::FIGHT_RANGE))
+                    return true;
+
+        return false;
+    }
+
+    void Engage(Player* player)
+    {
+        _engaged = true;
+        _yelled = true;
+        Talk(FinalConfrontation::SAY_AGGRO, player);
+
+        _events.Reset();
+        _events.ScheduleEvent(FinalConfrontation::EVENT_REVENUE_STREAM, urand(1000, 3000));
+        _events.ScheduleEvent(FinalConfrontation::EVENT_UNLOAD_TOXIC_ASSETS, urand(4000, 5800));
+        _events.ScheduleEvent(FinalConfrontation::EVENT_DOWNSIZING, urand(6000, 7000));
+        _events.ScheduleEvent(FinalConfrontation::EVENT_YOURE_FIRED, 8000);
+        _events.ScheduleEvent(FinalConfrontation::EVENT_CALL_A_MEETING, urand(14000, 18000));
+
+        if (Creature* thrall = GetThrall())
+            if (!thrall->GetVictim() && thrall->IsAIEnabled)
+                thrall->AI()->AttackStart(me);
+    }
+
+    void Check()
+    {
+        // the yell for a goblin who comes for the quest
+        bool questGoblin = false;
+        std::list<Player*> players;
+        me->GetPlayerListInGrid(players, FinalConfrontation::YELL_RANGE);
+        for (Player* player : players)
+        {
+            if (player->IsAlive() && player->GetQuestStatus(FinalConfrontation::QUEST_FINAL_CONFRONTATION) == QUEST_STATUS_INCOMPLETE)
+            {
+                questGoblin = true;
+                if (!_yelled && !_engaged)
+                    Talk(FinalConfrontation::SAY_TRAITOR, player);
+                break;
+            }
+        }
+        _yelled = questGoblin || _engaged;
+
+        bool goblin = HasGoblinAttacker();
+        if (!_engaged && goblin)
+        {
+            for (ThreatReference const* ref : me->GetThreatManager().GetUnsortedThreatList())
+            {
+                Unit* victim = ref->GetVictim();
+                Player* player = victim ? victim->GetCharmerOrOwnerPlayerOrPlayerItself() : nullptr;
+                if (player)
+                {
+                    Engage(player);
+                    break;
+                }
+            }
+        }
+        else if (_engaged && !goblin)
+        {
+            // the goblins are gone: back to the stand-off with Thrall
+            _engaged = false;
+            _events.Reset();
+            me->SetFullHealth();
+        }
+
+        if (!_engaged)
+            if (Creature* thrall = GetThrall())
+                if (thrall->GetHealth() < thrall->GetMaxHealth())
+                    thrall->SetFullHealth();
+    }
+
+    void StopFighting()
+    {
+        me->AttackStop();
+        me->GetThreatManager().RemoveMeFromThreatLists();
+        me->GetThreatManager().ClearAllThreat();
+        me->CombatStop(true);
+    }
+
+    void Surrender()
+    {
+        _engaged = false;
+        _events.Reset();
+
+        // credit for every goblin who fought, on foot or in the uniform
+        std::vector<Player*> goblins;
+        for (ThreatReference const* ref : me->GetThreatManager().GetUnsortedThreatList())
+        {
+            Unit* victim = ref->GetVictim();
+            Player* player = victim ? victim->GetCharmerOrOwnerPlayerOrPlayerItself() : nullptr;
+            if (player && std::find(goblins.begin(), goblins.end(), player) == goblins.end())
+                goblins.push_back(player);
+        }
+
+        me->InterruptNonMeleeSpells(false);
+        me->RemoveAurasDueToSpell(FinalConfrontation::SPELL_UNLOAD_TOXIC_ASSETS);
+        me->RemoveAurasDueToSpell(FinalConfrontation::SPELL_REVENUE_STREAM);
+        me->SetFaction(FinalConfrontation::FACTION_FRIENDLY);
+        me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_PC | UNIT_FLAG_IMMUNE_TO_NPC);
+        me->SetReactState(REACT_PASSIVE);
+        StopFighting();
+        me->GetMotionMaster()->Clear();
+        me->GetMotionMaster()->MoveIdle();
+        me->StopMoving();
+
+        for (Player* player : goblins)
+            player->KilledMonsterCredit(me->GetEntry());
+
+        if (Creature* thrall = GetThrall())
+        {
+            if (thrall->IsAIEnabled)
+                thrall->AI()->EnterEvadeMode();
+            me->SetFacingToObject(thrall);
+        }
+
+        Talk(FinalConfrontation::SAY_UNCLE);
+        _events.ScheduleEvent(FinalConfrontation::EVENT_OUTRO_BEATEN, 6000);
+    }
+
+    void ThrallTalk(uint8 id)
+    {
+        if (Creature* thrall = GetThrall())
+            if (thrall->IsAIEnabled)
+                thrall->AI()->Talk(id, me);
+    }
+
+    void Outro(uint32 eventId)
+    {
+        switch (eventId)
+        {
+            case FinalConfrontation::EVENT_OUTRO_BEATEN:
+                Talk(FinalConfrontation::SAY_BEATEN);
+                _events.ScheduleEvent(FinalConfrontation::EVENT_OUTRO_YOUR_GOBLIN, 10000);
+                break;
+            case FinalConfrontation::EVENT_OUTRO_YOUR_GOBLIN:
+                if (Creature* thrall = GetThrall())
+                    me->SetFacingToObject(thrall);
+                Talk(FinalConfrontation::SAY_YOUR_GOBLIN);
+                _events.ScheduleEvent(FinalConfrontation::EVENT_OUTRO_THRALL_THINKS, 6000);
+                break;
+            case FinalConfrontation::EVENT_OUTRO_THRALL_THINKS:
+                ThrallTalk(FinalConfrontation::SAY_THRALL_THINKS);
+                _events.ScheduleEvent(FinalConfrontation::EVENT_OUTRO_THRALL_REMAIN, 5000);
+                break;
+            case FinalConfrontation::EVENT_OUTRO_THRALL_REMAIN:
+                ThrallTalk(FinalConfrontation::SAY_THRALL_REMAIN);
+                _events.ScheduleEvent(FinalConfrontation::EVENT_OUTRO_THRALL_REPRESENTATIVE, 7000);
+                break;
+            case FinalConfrontation::EVENT_OUTRO_THRALL_REPRESENTATIVE:
+                ThrallTalk(FinalConfrontation::SAY_THRALL_REPRESENTATIVE);
+                _events.ScheduleEvent(FinalConfrontation::EVENT_OUTRO_THRALL_NEW_HOME, 11000);
+                break;
+            case FinalConfrontation::EVENT_OUTRO_THRALL_NEW_HOME:
+                ThrallTalk(FinalConfrontation::SAY_THRALL_NEW_HOME);
+                _events.ScheduleEvent(FinalConfrontation::EVENT_OUTRO_AS_YOU_SAY, 9000);
+                break;
+            case FinalConfrontation::EVENT_OUTRO_AS_YOU_SAY:
+                Talk(FinalConfrontation::SAY_AS_YOU_SAY);
+                _events.ScheduleEvent(FinalConfrontation::EVENT_OUTRO_LEAVE, 8000);
+                break;
+            case FinalConfrontation::EVENT_OUTRO_LEAVE:
+                // comes back as the Trade Prince who still has to be dealt with (spawn time of the spawn)
+                me->DespawnOrUnsummon();
+                // the spawn time counts from the moment he leaves: a forced despawn adds the corpse time of an elite (5 minutes) on top
+                me->SetRespawnTime(me->GetRespawnDelay());
+                me->SaveRespawnTime();
+                break;
+            default:
+                break;
+        }
+    }
+
+    EventMap _events;
+    bool _engaged;
+    bool _surrendered;
+    bool _surrenderPending;
+    bool _yelled;
+    uint32 _checkTimer;
+};
+
+// 74916 - Final Confrontation: Quest Complete
+class spell_lost_isles_final_confrontation_complete : public SpellScript
+{
+    PrepareSpellScript(spell_lost_isles_final_confrontation_complete);
+
+    void HandleScript(SpellEffIndex /*effIndex*/)
+    {
+        Unit* target = GetHitUnit();
+        if (!target)
+            return;
+
+        Creature* uniform = target->GetVehicleCreatureBase();
+        if (!uniform || uniform->GetEntry() != FinalConfrontation::NPC_FOOTBOMB_UNIFORM)
+            return;
+
+        target->ExitVehicle();
+        uniform->DespawnOrUnsummon(500);
+    }
+
+    void Register() override
+    {
+        OnEffectHitTarget += SpellEffectFn(spell_lost_isles_final_confrontation_complete::HandleScript, EFFECT_1, SPELL_EFFECT_SCRIPT_EFFECT);
+    }
+};
+
 void AddSC_lost_isles()
 {
     new creature_script<npc_lost_isles_doc_zapnozzle>("npc_lost_isles_doc_zapnozzle");
@@ -523,4 +1134,8 @@ void AddSC_lost_isles()
     new spell_script<spell_lost_isles_new_miner>("spell_lost_isles_new_miner");
     new quest_lost_isles_warchiefs_revenge();
     new spell_script<spell_lost_isles_warchiefs_revenge_accept>("spell_lost_isles_warchiefs_revenge_accept");
+    new spell_script<spell_lost_isles_weed_whacker>("spell_lost_isles_weed_whacker");
+    new spell_script<spell_kcgyi_assistant_greely>("spell_kcgyi_assistant_greely");
+    new creature_script<npc_lost_isles_gallywix_final>("npc_lost_isles_gallywix_final");
+    new spell_script<spell_lost_isles_final_confrontation_complete>("spell_lost_isles_final_confrontation_complete");
 }

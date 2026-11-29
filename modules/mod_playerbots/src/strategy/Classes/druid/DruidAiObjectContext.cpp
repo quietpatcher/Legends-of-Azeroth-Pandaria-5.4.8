@@ -71,6 +71,21 @@ private:
     static Strategy* heal(PlayerbotAI* botAI) { return new HealDruidStrategy(botAI); }
 };
 
+// Mark of the Wild on the druid itself: not while another 5% stats buff (Blessing of Kings, Legacy of the Emperor) is up
+class TTMarkOfTheWildTrigger : public BuffTrigger
+{
+public:
+    TTMarkOfTheWildTrigger(PlayerbotAI* botAI) : BuffTrigger(botAI, "mark of the wild") {}
+
+    bool IsActive() override
+    {
+        if (botAI->HasBuffOfSameCategory(1126, bot))
+            return false;
+
+        return BuffTrigger::IsActive();
+    }
+};
+
 class DruidTriggerFactoryInternal : public NamedObjectContext<Trigger>
 {
 public:
@@ -95,7 +110,7 @@ public:
 private:
     static Trigger* tt_bear_form(PlayerbotAI* botAI) { return new BuffTrigger(botAI, "bear form"); }
     static Trigger* tt_cat_form(PlayerbotAI* botAI) { return new BuffTrigger(botAI, "cat form"); }
-    static Trigger* tt_mark_of_the_wild(PlayerbotAI* botAI) { return new BuffTrigger(botAI, "mark of the wild"); }
+    static Trigger* tt_mark_of_the_wild(PlayerbotAI* botAI) { return new TTMarkOfTheWildTrigger(botAI); }
     static Trigger* tt_mark_of_the_wild_on_party(PlayerbotAI* botAI) { return new BuffOnPartyTrigger(botAI, "mark of the wild", 2); }
     static Trigger* tt_moonfire(PlayerbotAI* botAI) { return new DebuffTrigger(botAI, "moonfire", 1, true); }
     static Trigger* tt_rake(PlayerbotAI* botAI) { return new DebuffTrigger(botAI, "rake", 1, true); }

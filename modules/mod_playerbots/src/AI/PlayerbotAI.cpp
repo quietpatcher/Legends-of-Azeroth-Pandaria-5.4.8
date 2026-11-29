@@ -1895,6 +1895,51 @@ void PlayerbotAI::RemoveAura(std::string const name)
         bot->RemoveAurasDueToSpell(spellid);
 }
 
+// The unit already carries a buff of the same exclusive category as the given spell, cast from another spell. The 5%
+// stats raid buffs (Mark of the Wild, Blessing of Kings, Legacy of the Emperor, Embrace of the Shale Spider) do not
+// stack in 5.4.8: only the strongest counts, so a second one is a wasted cast. The category is read from the server's
+// own stack rules (spell_group) and, for the stats buffs, from the aura itself: the same percent-stat aura on the same
+// stats with a buff-length duration. Checking the aura name alone made a member with Kings count as unbuffed.
+bool PlayerbotAI::HasBuffOfSameCategory(uint32 spellId, Unit* unit)
+{
+    SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(spellId);
+    if (!spellInfo || !unit)
+        return false;
+
+    SpellSpellGroupMapBounds groups = sSpellMgr->GetSpellSpellGroupMapBounds(spellInfo->GetFirstRankSpell()->Id);
+    bool const grouped = groups.first != groups.second;
+
+    for (auto const& itr : unit->GetAppliedAuras())
+    {
+        SpellInfo const* other = itr.second->GetBase()->GetSpellInfo();
+        if (other->Id == spellInfo->Id || other->IsPassive() || !other->IsPositive())
+            continue;
+
+        if (grouped)
+        {
+            SpellGroupStackRule rule = sSpellMgr->CheckSpellGroupStackRules(spellInfo, other);
+            if (rule == SPELL_GROUP_STACK_RULE_EXCLUSIVE || rule == SPELL_GROUP_STACK_RULE_EXCLUSIVE_SAME_EFFECT)
+                return true;
+        }
+
+        if (other->GetMaxDuration() < 10 * MINUTE * IN_MILLISECONDS)
+            continue;
+
+        for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+        {
+            if (spellInfo->Effects[i].ApplyAuraName != SPELL_AURA_MOD_TOTAL_STAT_PERCENTAGE)
+                continue;
+
+            for (uint8 j = 0; j < MAX_SPELL_EFFECTS; ++j)
+                if (other->Effects[j].ApplyAuraName == SPELL_AURA_MOD_TOTAL_STAT_PERCENTAGE &&
+                    other->Effects[j].MiscValueB == spellInfo->Effects[i].MiscValueB)
+                    return true;
+        }
+    }
+
+    return false;
+}
+
 Aura* PlayerbotAI::GetAura(std::string const name, Unit* unit, bool checkIsOwner, bool checkDuration, int checkStack)
 {
     if (!unit)
@@ -2530,9 +2575,18 @@ bool PlayerbotAI::CastSpell(uint32 spellId, Unit* target, Item* itemTarget)
             test->m_targets.SetDst(*target);
         else
             test->m_targets.SetUnitTarget(target);
-        SpellCastResult strict = test->CheckCast(true);
+        // A weapon imbue is cast on an item; without the item the check answers "item not found".
+        if (itemTarget)
+            test->m_targets.SetItemTarget(itemTarget);
+        // CheckCast alone never runs the OnCheckCast hooks of a spell script: the scripts are loaded by prepare, not by
+        // the constructor. Ambush (target facing the rogue), Touch of Death (target health above the monk's) and Unleash
+        // Elements (no weapon imbue) pass this check and fail in prepare, which sets no cooldown, so they were tried on
+        // every tick (5 to 6 a second). CheckPetCast loads the scripts and then does the same CheckCast(true);
+        // its only extra result for a player is "spell in progress", which prepare reports itself, so let that one pass.
+        SpellCastResult strict = test->CheckPetCast(nullptr);
         delete test;
-        if (strict != SPELL_CAST_OK && strict != SPELL_FAILED_NOT_INFRONT && strict != SPELL_FAILED_UNIT_NOT_INFRONT)
+        if (strict != SPELL_CAST_OK && strict != SPELL_FAILED_NOT_INFRONT && strict != SPELL_FAILED_UNIT_NOT_INFRONT &&
+            strict != SPELL_FAILED_SPELL_IN_PROGRESS)
         {
             _spellRetryBlock[spellId] = getMSTime() + 1000;
             sBotLife->Count(BLC_CAST_STRICT_FAIL);
@@ -2546,10 +2600,11 @@ bool PlayerbotAI::CastSpell(uint32 spellId, Unit* target, Item* itemTarget)
     Spell* spell = new Spell(bot, spellInfo, TRIGGERED_NONE);
     spell->m_cast_count += 1;
     SpellCastTargets targets;
-    if (spellInfo->Targets & TARGET_FLAG_ITEM)
+    if (itemTarget || (spellInfo->Targets & TARGET_FLAG_ITEM))
     {
-        //spell->m_CastItem = itemTarget ? itemTarget : aiObjectContext->GetValue<Item*>("item for spell", spellId)->Get();
-        targets.SetItemTarget(spell->m_CastItem);
+        // The item the spell is cast on (a shaman weapon imbue). This used to pass m_CastItem, the item a spell is cast
+        // from, which is never set here, so an item-targeted spell had no target at all.
+        targets.SetItemTarget(itemTarget);
 
         if (bot->GetTradeData())
         {

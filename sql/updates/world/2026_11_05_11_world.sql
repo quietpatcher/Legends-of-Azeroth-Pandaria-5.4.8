@@ -1,6 +1,6 @@
 -- To-do 446, Fenris Keep, quest 27099 No Escape (simplified scene, owner decision 30-10): on the live server Agatha (44951) did not react to a
 -- player on the quest standing next to her; on dev the first approach to the Agatha loaded at server start also gave nothing, after a kill and
--- respawn it worked every time. Cause NOT proven (state/fix433_446_20261105.md): either the start state misses event phase 1, or she stands in
+-- respawn it worked every time. Cause NOT proven (internal notes): either the start state misses event phase 1, or she stands in
 -- combat (OOC_LOS returns while IsInCombat). Make the trigger independent of both:
 -- (1) event 0 (OOC_LOS) fires in every event phase (mask 0 instead of 1); the quest condition (27099 taken = INCOMPLETE) still stops a second
 --     trigger for the same player, because the credit completes the objective;

@@ -2,7 +2,7 @@
 -- Refs #475, #439. cp8 24902 "The Hunt For Sylvanas": Tobias Mistmantle 38507 is in combat again and never walks.
 -- SQL only, no build needed.
 --
--- Evidence (wave 30, build 30, state/t439/cp8.log + cp8.server.log): after the accept Tobias repeats Talk 0 ("Let us go
+-- Evidence (internal notes): after the accept Tobias repeats Talk 0 ("Let us go
 -- at once...") every ~5 s and the server logs "SmartAI::StartPath: Creature entry 38507 wanted to start waypoint
 -- movement while in combat, ignoring." x10. The player is not in combat (PROBE attackers=0, flags=-), no bot is on map
 -- 654, and 2026_10_09_11 is still applied (creature_template 38507 unit_flags 33536 = IMMUNE_TO_PC|IMMUNE_TO_NPC).

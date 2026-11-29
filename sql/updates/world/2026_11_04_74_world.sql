@@ -13,7 +13,7 @@
 -- CMSG_GOSSIP_HELLO is dropped silently (NPCHandler.cpp:469-474) and CMSG_QUESTGIVER_ACCEPT_QUEST is answered
 -- by SMSG_GOSSIP_COMPLETE (QuestHandler.cpp:236-241). 24902 is never added, so her SAI (event 19) never
 -- summons Tobias 38507. The fight runs in cycles (300 s banshee respawn), so the failure is intermittent.
--- Evidence (w19, state/t439/cp8.log): the decoded SMSG_ATTACKSTART packets show 220832 -> 222310 and 222312,
+-- Evidence (internal notes): the decoded SMSG_ATTACKSTART packets show 220832 -> 222310 and 222312,
 -- 220885 -> 222310 and 222312, 221855 -> 222310, 222311 and 222312, plus 36 melee swings from 220832.
 -- During those swings the player stood still 1.4 yd from Lorna's spawn with attackers=0 (PROBE in cp8.server.log).
 --

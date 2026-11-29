@@ -87,6 +87,8 @@ public:
         creators["fire elemental totem"] = &ShamanATriggerFactoryInternal::tt_fire_elemental_totem;
         creators["maelstrom weapon 4"] = &ShamanATriggerFactoryInternal::tt_maelstrom_weapon_4;
         creators["medium aoe and healer should attack"] = &ShamanATriggerFactoryInternal::tt_medium_aoe_and_healer_should_attack;
+        creators["main hand weapon no imbue"] = &ShamanATriggerFactoryInternal::tt_main_hand_weapon_no_imbue;
+        creators["off hand weapon no imbue"] = &ShamanATriggerFactoryInternal::tt_off_hand_weapon_no_imbue;
     }
 
 private:
@@ -101,10 +103,28 @@ private:
     static Trigger* tt_fire_elemental_totem(PlayerbotAI* botAI) { return new BoostTrigger(botAI, "fire elemental totem"); }
     static Trigger* tt_maelstrom_weapon_4(PlayerbotAI* botAI) { return new HasAuraStackTrigger(botAI, "maelstrom weapon", 4); }
     static Trigger* tt_medium_aoe_and_healer_should_attack(PlayerbotAI* botAI) { return new TwoTriggers(botAI, "medium aoe", "healer should attack"); }
+    static Trigger* tt_main_hand_weapon_no_imbue(PlayerbotAI* botAI) { return new ShamanWeaponNoImbueTrigger(botAI, "main hand weapon no imbue", EQUIPMENT_SLOT_MAINHAND); }
+    static Trigger* tt_off_hand_weapon_no_imbue(PlayerbotAI* botAI) { return new ShamanWeaponNoImbueTrigger(botAI, "off hand weapon no imbue", EQUIPMENT_SLOT_OFFHAND); }
 };
 
 // MoP actions missing from the port (spell names must match the MoP client exactly)
-SPELL_ACTION(TTCastUnleashElementsAction, "unleash elements");
+// Unleash Elements unleashes the imbue of a weapon. Without an imbue (a broken weapon cannot hold one) the core refuses
+// the cast and the bot tried again every tick.
+class TTCastUnleashElementsAction : public CastSpellAction
+{
+public:
+    TTCastUnleashElementsAction(PlayerbotAI* botAI) : CastSpellAction(botAI, "unleash elements") {}
+
+    bool isUseful() override
+    {
+        for (uint8 slot : { EQUIPMENT_SLOT_MAINHAND, EQUIPMENT_SLOT_OFFHAND })
+            if (Item* item = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
+                if (!item->IsBroken() && item->GetEnchantmentId(TEMP_ENCHANTMENT_SLOT))
+                    return CastSpellAction::isUseful();
+
+        return false;
+    }
+};
 
 class ShamanAiObjectContextInternal : public NamedObjectContext<Action>
 {

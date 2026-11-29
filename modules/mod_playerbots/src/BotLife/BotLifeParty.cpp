@@ -1048,6 +1048,7 @@ bool BotLifeMgr::PartyFollowerUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 
         t.nextBagCheck = now + urand(45000, 75000);
         AcceptFromStarterItem(bot, t, now);
         ManageBags(bot, 4, true, &t);
+        RepairAtVendor(bot);   // the members of a group make no town visits
     }
 
     if (_rest && DoRest(bot, t, now))

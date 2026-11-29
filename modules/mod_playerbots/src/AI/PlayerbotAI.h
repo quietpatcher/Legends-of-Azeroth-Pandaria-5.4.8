@@ -199,6 +199,7 @@ public:
     bool CastSpell(uint32 spellId, float x, float y, float z, Item* itemTarget = nullptr);
     virtual bool HasAura(std::string const spellName, Unit* player, bool maxStack = false, bool checkIsOwner = false,
         int maxAmount = -1, bool checkDuration = false);
+    bool HasBuffOfSameCategory(uint32 spellId, Unit* unit);
     Aura* GetAura(std::string const spellName, Unit* unit, bool checkIsOwner = false, bool checkDuration = false,
         int checkStack = -1);
     virtual bool HasAnyAuraOf(Unit* player, ...);

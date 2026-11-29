@@ -3002,6 +3002,38 @@ void Creature::SetFlying(bool enable)
     SetDisableGravity(enable);
 }
 
+// UpdateMovementFlags skips a creature that is controlled by a player (UNIT_FLAG_PLAYER_CONTROLLED), so a
+// ridden vehicle whose movement template allows flight gets its flight state here: when the rider takes
+// the controls (apply) and when he lets go of them. Creatures that cannot fly are left untouched.
+void Creature::SetControlledFlight(bool apply)
+{
+    if (!GetMovementTemplate().IsFlightAllowed())
+        return;
+
+    if (apply)
+    {
+        float ground = GetFloorZ();
+        bool isInAir = G3D::fuzzyGt(GetPositionZMinusOffset(), ground + 0.05f) || G3D::fuzzyLt(GetPositionZMinusOffset(), ground - 0.05f);
+
+        // Same rule as UpdateMovementFlags, but it only ever switches flight on: a flyer that also walks
+        // and stands on the ground keeps its gravity and takes off through CAN_FLY.
+        if (isInAir || !CanWalk())
+            SetFlying(true);
+
+        SetCanFly(true);
+
+        // SetCanFly adds the pitching flag only when it changes CAN_FLY; a creature that already had
+        // CAN_FLY from its creation needs it here, or the 5.4.8 client cannot climb or descend.
+        if (SetAlwaysAllowPitching(true))
+            m_controlledFlightPitching = true;
+    }
+    else if (m_controlledFlightPitching)
+    {
+        m_controlledFlightPitching = false;
+        SetAlwaysAllowPitching(false);
+    }
+}
+
 void Creature::SetObjectScale(float scale)
 {
     Unit::SetObjectScale(scale);

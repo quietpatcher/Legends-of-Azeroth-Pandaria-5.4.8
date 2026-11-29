@@ -16711,6 +16711,21 @@ bool Unit::SetCharmedBy(Unit* charmer, CharmType type, AuraApplication const* au
                 if (this->GetEntry() != 69458 && this->GetEntry() != 67275 && this->GetEntry() != 68849 && this->GetEntry() != 72952)
                     charmer->ToPlayer()->SetMover(this);
 
+                if (Creature* creature = ToCreature())
+                {
+                    // A flying vehicle needs CAN_FLY and pitching for its rider (no-op for ground vehicles)
+                    creature->SetControlledFlight(true);
+
+                    Vehicle* kit = GetVehicleKit();
+                    VehicleSeatEntry const* seat = kit ? kit->GetSeatForPassenger(charmer) : nullptr;
+                    TC_LOG_DEBUG("entities.vehicle", "Vehicle control: player {} takes entry {} (vehicle {}, vehicle flags 0x{:X}), seat {} (flags 0x{:X}), "
+                        "unit flags 0x{:X}, movement flags 0x{:X}, extra movement flags 0x{:X}, flight allowed {}, ground allowed {}, run speed {}, flight speed {}",
+                        charmer->GetName().c_str(), GetEntry(), kit ? kit->GetVehicleInfo()->m_ID : 0, kit ? kit->GetVehicleInfo()->m_flags : 0,
+                        seat ? seat->m_ID : 0, seat ? seat->m_flags : 0, GetUInt32Value(UNIT_FIELD_FLAGS), GetUnitMovementFlags(), uint32(GetExtraUnitMovementFlags()),
+                        creature->GetMovementTemplate().IsFlightAllowed() ? 1 : 0, creature->GetMovementTemplate().IsGroundAllowed() ? 1 : 0,
+                        GetSpeed(MOVE_RUN), GetSpeed(MOVE_FLIGHT));
+                }
+
                 charmer->ToPlayer()->VehicleSpellInitialize();
                 break;
             case CHARM_TYPE_POSSESS:
@@ -16836,6 +16851,11 @@ void Unit::RemoveCharmedBy(Unit* charmer)
         }
         ToPlayer()->SetClientControl(this, true);
     }
+
+    // The rider lets go of a flying vehicle: take back what SetControlledFlight(true) added for him
+    if (type == CHARM_TYPE_VEHICLE)
+        if (Creature* creature = ToCreature())
+            creature->SetControlledFlight(false);
 
     // If charmer still exists
     if (!charmer)

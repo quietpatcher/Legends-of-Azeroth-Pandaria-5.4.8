@@ -1,0 +1,4 @@
+-- Creature type flag 0x00080000 (missile collision) for two creatures whose pre-image in our world is 0: Oomlot Warrior (38531, quest 24901 Town-In-A-Box: Under Attack) and Guardian Flag Tracker (47459, Mount Hyjal). The core lets a trajectory missile (DEST_TRAJ) stop only on creatures with this flag. The 38531 line is identical to the separate Oomlot fix and safe to apply together with it.
+-- Rollback: rollback_2026_11_29_02_world.sql (type_flags of both entries back to the explicit pre-image 0)
+-- Source: sweep of all creature_template rows: ref_cpp (4.3.4 sniff TDB) and ref_sf (SkyFire 5.4.8 DB) both have type_flags & 524288 for exactly these two entries and our world lacks it; no other entry differs in either direction between ours and both references.
+UPDATE `creature_template` SET `type_flags` = `type_flags` | 524288 WHERE `entry` IN (38531, 47459);

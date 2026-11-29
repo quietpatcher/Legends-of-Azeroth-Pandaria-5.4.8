@@ -551,7 +551,9 @@ private:
 
     // town visits
     bool StartTownVisit(Player* bot, BotLifeInfo& t, uint32 now);
-    bool NeedsRepair(Player* bot) const;
+    bool NeedsRepair(Player* bot, uint32 belowPct = 20) const;
+    bool RepairAtVendor(Player* bot, float range = 30.0f, uint32 belowPct = 20);                                   // at a repair vendor within reach
+    bool StartRepairTrip(Player* bot, BotLifeInfo& t, uint32 now);      // walk to the nearest repair vendor
     bool PickTownSpot(Player* bot, BotLifeInfo& t, bool sameZone);
     void EndTownVisit(Player* bot, BotLifeInfo& t, uint32 now);
 

@@ -7,31 +7,35 @@
 
 #include "Playerbots.h"
 
-void PaladinBuffManaStrategy::InitTriggers(std::vector<TriggerNode*>& triggers)
+// 5.4.8 has two blessings, Kings and Might (Wisdom and Sanctuary are gone). Every paladin, whatever its spec, keeps one
+// of them on itself and its group; which one is decided by the triggers (ChoosePaladinBlessing).
+static void BlessingTriggers(std::vector<TriggerNode*>& triggers)
 {
     triggers.push_back(
-        new TriggerNode("blessing of wisdom on party",
-                        NextAction::array(0, new NextAction("blessing of wisdom on party", 11.0f), nullptr)));
-    // triggers.push_back(new TriggerNode("blessing", NextAction::array(0, new NextAction("blessing of wisdom",
-    // ACTION_HIGH + 8), nullptr)));
+        new TriggerNode("blessing of kings", NextAction::array(0, new NextAction("blessing of kings", 12.0f), nullptr)));
+    triggers.push_back(
+        new TriggerNode("blessing of kings on party",
+                        NextAction::array(0, new NextAction("blessing of kings on party", 11.0f), nullptr)));
+    triggers.push_back(
+        new TriggerNode("blessing of might", NextAction::array(0, new NextAction("blessing of might", 12.0f), nullptr)));
+    triggers.push_back(
+        new TriggerNode("blessing of might on party",
+                        NextAction::array(0, new NextAction("blessing of might on party", 11.0f), nullptr)));
+}
+
+void PaladinBuffManaStrategy::InitTriggers(std::vector<TriggerNode*>& triggers)
+{
+    BlessingTriggers(triggers);
 }
 
 void PaladinBuffHealthStrategy::InitTriggers(std::vector<TriggerNode*>& triggers)
 {
-    triggers.push_back(
-        new TriggerNode("blessing of kings on party",
-                        NextAction::array(0, new NextAction("blessing of kings on party", 11.0f), nullptr)));
-    // triggers.push_back(new TriggerNode("blessing", NextAction::array(0, new NextAction("blessing of kings",
-    // ACTION_HIGH + 8), nullptr)));
+    BlessingTriggers(triggers);
 }
 
 void PaladinBuffDpsStrategy::InitTriggers(std::vector<TriggerNode*>& triggers)
 {
-    triggers.push_back(
-        new TriggerNode("blessing of might on party",
-                        NextAction::array(0, new NextAction("blessing of might on party", 11.0f), nullptr)));
-    // triggers.push_back(new TriggerNode("blessing", NextAction::array(0, new NextAction("blessing of might",
-    // ACTION_HIGH + 8), nullptr)));
+    BlessingTriggers(triggers);
 }
 
 void PaladinBuffArmorStrategy::InitTriggers(std::vector<TriggerNode*>& triggers)
@@ -66,9 +70,5 @@ void PaladinBuffThreatStrategy::InitTriggers(std::vector<TriggerNode*>& triggers
 
 void PaladinBuffStatsStrategy::InitTriggers(std::vector<TriggerNode*>& triggers)
 {
-    triggers.push_back(
-        new TriggerNode("blessing of kings on party",
-                        NextAction::array(0, new NextAction("blessing of kings on party", 11.0f), nullptr)));
-    // triggers.push_back(new TriggerNode("blessing", NextAction::array(0, new NextAction("blessing of kings",
-    // ACTION_HIGH + 8), nullptr)));
+    BlessingTriggers(triggers);
 }

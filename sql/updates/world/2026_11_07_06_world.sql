@@ -4,7 +4,7 @@
 -- summon's death row adds 1, so the counter never reached 3. Gharsul now reports the event to the player who killed him
 -- (action invoker on death), which is the quest goal ("Gharsul the Remorseless slain" + Mirveda protected; if she dies first
 -- the quest has already failed).
--- Source: own-client retest 07-11 (state/devtest_dev97j_20261105.md 'To-do 490 retest evade-reset'), SmartScript.cpp OnReset,
+-- Source: own-client retest 07-11 (internal notes), SmartScript.cpp OnReset,
 -- quest_template 8488 SpecialFlags 2.
 -- Rollback: DELETE FROM smart_scripts WHERE entryorguid = 15958 AND source_type = 0 AND id = 6;
 DELETE FROM `smart_scripts` WHERE `entryorguid` = 15958 AND `source_type` = 0 AND `id` = 6;

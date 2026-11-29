@@ -1,0 +1,7 @@
+-- Kezan (zone 4737): gameobject spawns that exist only in phase 1 get the phase mask of their quest stage.
+-- Change: phaseMask of the 56 listed guids set to the mask of the single client phase id of the reference spawn (id 169=3, 380=4, 382=240, 383=32).
+-- Source: Cataclysm Preservation sniff database spawn with the same id within 3 yd and exactly one phase id; mapping client phase id -> our mask cross-checked against the spawns of the same zone that already carry a stage mask (the mapped mask is contained in the existing mask in at least 80% of at least 10 matches); sniff-less, multi-phase, duplicate and unproven-mapping spawns are left untouched.
+-- Rollback: UPDATE `gameobject` SET `phaseMask`=1 WHERE `zoneId`=4737 AND `guid` IN (the guids of the UPDATE statements below); (the update only touches rows that still have phaseMask 1, so the same guid lists restore the original state).
+
+UPDATE `gameobject` SET `phaseMask`=3 WHERE `phaseMask`=1 AND `zoneId`=4737 AND `guid` IN (168201,168209,168219,168226,168250,168260,168275,168282,168283,168284,168286,168289,168290,168292,168293,168297,168298,168299,168300,168301,168305,168306,168310,168312,168313,168314,168315,168316,168326,168328,168329,168333,168334,168335,168336,168341,168342,168343,168344,168345,168346,168347,168349,168350,168353,168354,168356,168357,168358,168359,168360,168361,168362,168363,216957);
+UPDATE `gameobject` SET `phaseMask`=4 WHERE `phaseMask`=1 AND `zoneId`=4737 AND `guid` IN (168365);

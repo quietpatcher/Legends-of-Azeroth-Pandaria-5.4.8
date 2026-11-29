@@ -1,6 +1,6 @@
 -- To-do 186: 90 exploration quests showed their objective twice in the quest log: quest_template.AreaDescription (imported from the Cataclysm 4.3.4 reference) plus a quest_objective of type 10 (area trigger) with an empty description; the core sends both lines.
 -- Change: the type-10 objective gets the AreaDescription text, AreaDescription is emptied, so the client shows one objective line that ticks off.
--- Verified: dev 04-11 own client (VM125 client 2, cache cleared), quests 29415 Missing Heirlooms, 62, 201, 76, 287, 273: one line with the right text, objective completes and the quest can be handed in (state/todo186_devtest_20261104.md).
+-- Verified: dev 04-11 own client (VM125 client 2, cache cleared), quests 29415 Missing Heirlooms, 62, 201, 76, 287, 273: one line with the right text, objective completes and the quest can be handed in (internal notes).
 -- Source: our DB (ref_cpp Cata 4.3.4 has AreaDescription as the only objective line); Blizzard forum report for Cataclysm Classic quest 29415 (same double line treated as a bug). Note: a client with an old quest cache keeps showing the old text until the cache refreshes.
 -- Rollback: restore the 90 quest_template and quest_objective rows from the pre-image (dev: ~/backup/todo186_pre_20261104.sql; prod: bundle pre-image dump).
 UPDATE quest_objective o JOIN quest_template q ON q.ID=o.questId

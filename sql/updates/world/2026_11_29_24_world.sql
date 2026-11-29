@@ -1,0 +1,11 @@
+-- Enemy at the Gates (30264): Krik'thik War Wagon 64274 and Krik'thik Catapult 64275 are static targets without abilities that must keep the damage
+-- of the clusterbombs dropped from the flying War Serpent.
+-- Rollback:
+--   UPDATE `creature_template` SET `AIName`='' WHERE `entry` IN (64274,64275);
+-- Cause: with the default aggressor AI a ground creature cannot reach an attacker that flies above it, so the wagon loses its only victim, evades and
+-- heals to full about 1 s after every hit: the objectives "War Wagons destroyed" and "Catapults destroyed" could not be completed.
+-- NullCreatureAI (passive, never evades) keeps the damage.
+-- Source: the 5.4.8-based reference databases and the Legion 7.3.5 world database have no script, AI or spells on 64274/64275 (inert siege units); Wowhead 64274 health 1,969,705 (unchanged).
+-- Evidence level: LOW for the method. NullCreatureAI is our own construction, no source names the AI of these units; chosen as the smallest change that stops the reset.
+-- Client result on dev: wagons and catapults keep their reduced health between bombs, die after 6 (wagon) or 4-5 (catapult) bombs and respawn after 60 s.
+UPDATE `creature_template` SET `AIName`='NullCreatureAI' WHERE `entry` IN (64274,64275);

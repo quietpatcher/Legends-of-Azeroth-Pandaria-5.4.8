@@ -1,7 +1,7 @@
 -- Source: 1LineAtaTime/LoA-Pandaria-Playerbots 2026_10_04_40_world_worgen_losing_your_tail_once.sql (GPLv2), Gilneas content port. Rollback notes: see the comments of the original below.
 -- Refs #439, #481. Follow-up of 2026_10_04_35: the Losing Your Tail trap fired twice for one player.
 --
--- Evidence (t439 run on build 3/4, state/t439/cp10.log): two "Such easy prey" + two boss emotes in the same
+-- Evidence (internal notes): two "Such easy prey" + two boss emotes in the same
 -- update (EVT 18217/18218). The trigger's OOC_LOS event runs on every relocation; the "no Dark Scout within 30 yd"
 -- condition is still true until the triggered 70795 summon lands, so a second 70794 went out before the first
 -- scout existed. Fix: also require that the invoker is not already under 70794 (the stun is applied by the

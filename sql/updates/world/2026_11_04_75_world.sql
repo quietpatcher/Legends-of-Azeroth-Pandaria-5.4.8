@@ -1,7 +1,7 @@
 -- Source: 1LineAtaTime/LoA-Pandaria-Playerbots 2026_10_09_11_world_gilneas_tobias_immune_npc.sql (GPLv2), Gilneas content port. Rollback notes: see the comments of the original below.
 -- Refs #475. cp8 24902 "The Hunt For Sylvanas": Tobias Mistmantle 38507 never walks his path.
 --
--- Evidence (wave 25, build 25, state/t439/cp8.log + cp8.server.log): after the accept Lorna summons Tobias, who repeats
+-- Evidence (internal notes): after the accept Lorna summons Tobias, who repeats
 -- Talk 0 ("Let us go at once...") every ~5 s, and the server logs
 --   "SmartAI::StartPath: Creature entry 38507 wanted to start waypoint movement while in combat, ignoring." (x5).
 -- In combat, passive -> evade -> home -> SmartAI::JustReachedHome -> SmartScript::OnReset, so his not-repeatable

@@ -12,6 +12,7 @@
 //#include "UseItemAction.h"
 #include "Value.h"
 
+class Item;
 class PlayerbotAI;
 class Unit;
 class WorldObject;
@@ -121,8 +122,13 @@ class CastEnchantItemAction : public CastSpellAction
 public:
     CastEnchantItemAction(PlayerbotAI* botAI, std::string const spell);
 
+    bool Execute(Event event) override;
     bool isPossible() override;
+    bool isUseful() override;
     std::string const GetTargetName() override { return "self target"; }
+
+protected:
+    Item* GetWeaponToEnchant();
 };
 
 class CastHealingSpellAction : public CastAuraSpellAction

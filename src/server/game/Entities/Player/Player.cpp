@@ -15984,9 +15984,14 @@ void Player::PrepareQuestMenu(ObjectGuid guid)
         if (!CanTakeQuest(quest, false))
             continue;
 
-        if (quest->IsTurnIn() && (!quest->IsRepeatable() || quest->IsDaily() || quest->IsWeekly() || quest->IsMonthly()))
+        // An auto-complete quest without objectives is only a turn-in entry where the NPC can also take it in; where this object
+        // only starts it (no ender row, e.g. 13919 Pelturas: the item is used at the Moonwell of Purity) it is an ordinary available
+        // quest, otherwise the client asks to complete it and HandleQuestgiverCompleteQuest drops the request silently.
+        bool const turnInHere = quest->IsTurnIn() && (quest->GetQuestType() == QUEST_TYPE_TURNIN || objectQIR.HasQuest(quest_id));
+
+        if (turnInHere && (!quest->IsRepeatable() || quest->IsDaily() || quest->IsWeekly() || quest->IsMonthly()))
             qm.AddMenuItem(quest_id, 0);
-        else if (quest->IsTurnIn())
+        else if (turnInHere)
             qm.AddMenuItem(quest_id, 4);
         else if (GetQuestStatus(quest_id) == QUEST_STATUS_NONE)
             qm.AddMenuItem(quest_id, 2);
@@ -23141,12 +23146,16 @@ void Player::VehicleSpellInitialize()
 
     data.FlushBits();
 
+    std::ostringstream sentSpells;                       // what goes on the bar, for the entities.vehicle debug log
+
     for (uint32 i = 0; i < CREATURE_MAX_SPELLS; ++i)
     {
         uint32 spellId = vehicle->m_spells[i];
         SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(spellId);
         if (!spellInfo)
         {
+            if (spellId)
+                sentSpells << " " << i << ":" << spellId << "(unknown spell)";
             data << uint16(0) << uint8(0) << uint8(i + 8);
             continue;
         }
@@ -23154,9 +23163,12 @@ void Player::VehicleSpellInitialize()
         if (!sConditionMgr->IsObjectMeetingVehicleSpellConditions(vehicle->GetEntry(), spellId, this, vehicle))
         {
             TC_LOG_DEBUG("condition", "VehicleSpellInitialize: conditions not met for Vehicle entry {} spell {}", vehicle->ToCreature()->GetEntry(), spellId);
+            sentSpells << " " << i << ":" << spellId << "(conditions not met)";
             data << uint16(0) << uint8(0) << uint8(i + 8);
             continue;
         }
+
+        sentSpells << " " << i << ":" << spellId << (spellInfo->IsPassive() ? "(passive)" : "");
 
         if (spellInfo->IsPassive())
             vehicle->CastSpell(vehicle, spellId, true);
@@ -23214,6 +23226,11 @@ void Player::VehicleSpellInitialize()
     data << uint8(vehicle->GetReactState());                // React State
     data << uint8(0);                                       // Command State
     data << uint16(0x800);                                  // DisableActions (set for all vehicles)
+
+    VehicleSeatEntry const* seat = GetVehicle() ? GetVehicle()->GetSeatForPassenger(this) : nullptr;
+    TC_LOG_DEBUG("entities.vehicle", "VehicleSpellInitialize: player {} vehicle entry {} seat {} (flags 0x{:X}), slot:spell sent:{}, cooldowns {}, react state {}, flags 0x800",
+        GetName().c_str(), vehicle->GetEntry(), seat ? seat->m_ID : 0, seat ? seat->m_flags : 0,
+        sentSpells.str().empty() ? std::string(" none") : sentSpells.str(), uint32(cooldownCount), uint32(vehicle->GetReactState()));
 
     GetSession()->SendPacket(&data);
 }

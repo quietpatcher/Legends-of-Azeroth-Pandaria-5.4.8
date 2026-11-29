@@ -1,4 +1,4 @@
--- To-do 449 part c (quest NPCs/objects without any spawn, state/missing_spawns/INDEX.md): spawns copied from reference DBs, only for candidates that
+-- To-do 449 part c (internal notes): spawns copied from reference DBs, only for candidates that
 -- were checked as active in 5.4.8 (quest in world.quest_template, no event/phase/scene/vehicle dependency, template present). Proposal only, NOT applied.
 -- cause: quest enders without any spawn in world.creature / world.gameobject, so the quests could not be handed in.
 -- change: 2 creature spawns + 1 gameobject spawn (all map 870, Pandaria), values copied 1:1 from ref_sf (SkyFire 5.4.x), phaseMask 1, spawnMask 1, as in

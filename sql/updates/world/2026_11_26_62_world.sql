@@ -1,0 +1,8 @@
+-- 23 creature templates (17 flight masters, 4 Darkmoon Faire NPCs, Vol'jin 38966, High Tinker Mekkatorque 42317): flags_extra 0 -> 8194 (CREATURE_FLAG_EXTRA_CIVILIAN 2 + NO_COMBAT 8192).
+-- Entries: 33253 34378 34927 34943 35136 35137 35138 35139 35140 35141 39210 39211 39212 41240 41246 43220 43225 (flight masters), 54334 55382 54345 55396 (Darkmoon Faire), 38966, 42317.
+-- Cause: since the CanStartAttack change (item 439) unit_flags 768 (IMMUNE_TO_PC + IMMUNE_TO_NPC) no longer stops a creature from attacking players of a hostile faction; all of these are level 85+ NPCs of a faction hostile to Horde or Alliance with npcflag gossip/flight master/quest giver and no combat scripts.
+-- Source: ref_cpp creature_template (sniff-based) carries flags_extra 8192 (NO_COMBAT) on all of them, ours is 0. Tested on dev with Ginny Goodwin 46006: 8192 alone did not stop her melee (Unit::Attack does not check NO_COMBAT), 8194 does (Creature::CanStartAttack returns false for civilians). Same value applied here. npcflag, unit_flags and faction are untouched.
+-- Not included: gryphon mounts 47241 47316 50426, Skyshredder Turret 49135 and Krazzworks Gyrocopter 50268 (vehicles, handled separately).
+UPDATE `creature_template` SET `flags_extra` = `flags_extra` | 8194 WHERE `entry` IN (33253,34378,34927,34943,35136,35137,35138,35139,35140,35141,39210,39211,39212,41240,41246,43220,43225,54334,55382,38966,42317,54345,55396);
+
+-- Rollback: UPDATE `creature_template` SET `flags_extra` = `flags_extra` & ~8194 WHERE `entry` IN (33253,34378,34927,34943,35136,35137,35138,35139,35140,35141,39210,39211,39212,41240,41246,43220,43225,54334,55382,38966,42317,54345,55396);

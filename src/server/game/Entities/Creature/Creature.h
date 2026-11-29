@@ -349,6 +349,7 @@ class TC_GAME_API Creature : public Unit, public GridObject<Creature>, public Ma
         void UpdateMovementFlags(bool force = false);
 
         void SetFlying(bool enable);
+        void SetControlledFlight(bool apply);
 
         bool UpdateStats(Stats stat) override;
         bool UpdateAllStats() override;
@@ -622,6 +623,7 @@ class TC_GAME_API Creature : public Unit, public GridObject<Creature>, public Ma
         Position m_homePosition;
         Position m_transportHomePosition;
         Position m_lastMovementFlagsUpdatePosition = Position{ INVALID_HEIGHT, INVALID_HEIGHT, INVALID_HEIGHT };
+        bool m_controlledFlightPitching = false;   // ALWAYS_ALLOW_PITCHING was added for the rider and is removed on release
         float m_originalOrientation = -1;
 
         bool DisableReputationGain;
