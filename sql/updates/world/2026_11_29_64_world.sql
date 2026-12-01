@@ -1,0 +1,7 @@
+-- Rollback: UPDATE `creature` SET `phaseMask`=1 for the same guids (the guid lists of both statements below), where `phaseMask` is 98304 or 32768.
+-- Entity: creatures 39591 Orc Battlesworn (58 spawns), 38510 Grimy Greasefingers (2), 39363 Chip Endale (2), 39426 Candy Cane (2) on the Lost Isles (zone 4720). They stood in phase 1, visible in every quest state; they belong to the late quest states only.
+-- Source: Cataclysm Preservation Project world database (4.3.4 sniffs), map 648: every row of these ids has PhaseId 184 (mask 32768) and/or 185 (mask 65536). 39591: 45 of 45 rows 184 or 185; 38510: 184 and 185; 39363: 2 of 2 rows 184; 39426: 1 of 1 row 184.
+-- Not proven: whether 58 Orc Battlesworn are too many (Wowhead shows 11 pins). Phase only, nothing is deleted.
+-- The rows are named by guid, so that other phase-1 rows of these ids stay as they are.
+UPDATE `creature` SET `phaseMask`=98304 WHERE `phaseMask`=1 AND `zoneId`=4720 AND `id` IN (39591,38510) AND `guid` IN (371776,371777,372180,372181,372182,372183,372184,372185,372186,372187,372188,372189,372190,372191,372192,372196,372197,372198,372200,372201,372203,372204,372205,372206,372208,372210,372211,372212,372214,372216,372218,372219,372220,372221,372222,372223,372224,372225,372226,372227,372228,372229,372230,372231,372232,372233,372234,372235,372236,372237,372238,372239,372240,372241,372242,372243,372244,372245,372246,372248);
+UPDATE `creature` SET `phaseMask`=32768 WHERE `phaseMask`=1 AND `zoneId`=4720 AND `id` IN (39363,39426) AND `guid` IN (372057,372058,372088,372089);

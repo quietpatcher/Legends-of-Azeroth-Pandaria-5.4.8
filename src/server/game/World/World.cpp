@@ -2312,6 +2312,9 @@ void World::SetInitialWorldSettings()
     TC_LOG_INFO("server.loading", "Loading Battle Pet quality data...");
     sObjectMgr->LoadBattlePetQualityData();
 
+    TC_LOG_INFO("server.loading", "Loading Battle Pet NPC teams...");
+    sObjectMgr->LoadBattlePetNpcTeams();
+
     TC_LOG_INFO("server.loading", "Loading Battle Pet item to species data...");
     sObjectMgr->LoadBattlePetItemToSpeciesData();
 

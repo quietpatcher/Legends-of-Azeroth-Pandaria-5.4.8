@@ -19,6 +19,10 @@
 #define PET_BATTLE_H
 
 #include "BattlePet.h"
+#include <memory>
+
+struct BattlePetNpcTeamMember;
+typedef std::vector<BattlePetNpcTeamMember> BattlePetNpcTeam;
 
 enum PetBattleMisc
 {
@@ -129,6 +133,12 @@ public:
     Creature* GetWildBattlePet() const { return m_wildBattlePet; }
     uint8 GetTeamIndex() const { return m_teamIndex; }
 
+    // team of a pet tamer NPC (battle_pet_npc_team): the pets belong to this team, the tamer stays in the world
+    bool IsNpcTeam() const { return m_tamerEntry != 0; }
+    uint64 GetTamerGuid() const { return m_tamerGuid; }
+    uint32 GetTamerEntry() const { return m_tamerEntry; }
+    uint32 GetTamerDisplayId() const { return m_tamerDisplayId; }
+
     int8 ConvertToGlobalIndex(int8 localPetIndex) const;
     int8 ConvertToLocalIndex(int8 globalPetIndex) const;
 
@@ -156,6 +166,7 @@ public:
 
     void AddPlayer(Player* player);
     void AddWildBattlePet(Creature* creature);
+    void AddNpcTeam(Creature* tamer, BattlePetNpcTeam const& npcTeam);
 
     void ResetActiveAbility();
 
@@ -166,6 +177,7 @@ public:
     void SetTurn(uint32 turn) { m_turn = turn; }
     uint32 GetTurn() const { return m_turn; }
     void TurnFinished();
+    void PrepareNpcMove();
 
     uint8 GetInputStatusFlags() const;
 
@@ -184,7 +196,12 @@ private:
     PetBattleTeamIndex m_teamIndex;
     uint32 m_turn = 0;
     bool m_ready = false;
-    PendingRoundMove m_pendingMove;
+    PendingRoundMove m_pendingMove = { PET_BATTLE_MOVE_TYPE_SWAP_OR_PASS, nullptr, 0 };
+
+    uint64 m_tamerGuid = 0;
+    uint32 m_tamerEntry = 0;
+    uint32 m_tamerDisplayId = 0;
+    std::vector<std::unique_ptr<BattlePet>> m_npcPets;  // pets of a tamer team, freed with the team
 };
 
 // -------------------------------------------------------------------------------
@@ -357,16 +374,17 @@ struct PetBattleRequest
 {
     // Data to read from packet
     ObjectGuid OpponentGuid;
-    uint32 LocationResult;                              // name dumped from client, use unknown
+    uint32 LocationResult = 0;                          // name dumped from client, use unknown
 
     G3D::Vector3 BattleOrigin;
     G3D::Vector3 TeamPositions[PET_BATTLE_MAX_TEAMS];
-    float BattleFacing;
+    float BattleFacing = 0.0f;
 
     // Data for creation of pet battle
-    PetBattleType Type;
-    Player* Challenger;
-    Unit* Opponent;
+    PetBattleType Type = PET_BATTLE_TYPE_PVE;
+    Player* Challenger = nullptr;
+    Unit* Opponent = nullptr;
+    uint32 TamerEntry = 0;                              // PvE against a pet tamer: creature entry with a battle_pet_npc_team, 0 = wild battle pet
 };
 
 typedef std::vector<PetBattleEffect> PetBattleEffectStore;
@@ -406,6 +424,8 @@ public:
     PetBattleTeam* GetTeam(PetBattleTeamIndex team) const;
     PetBattleTeam* Challenger() const { return m_teams[PET_BATTLE_TEAM_CHALLANGER]; }
     PetBattleTeam* Opponent() const { return m_teams[PET_BATTLE_TEAM_OPPONENT]; }
+
+    bool IsTamerBattle() const { return m_teams[PET_BATTLE_TEAM_OPPONENT] && m_teams[PET_BATTLE_TEAM_OPPONENT]->IsNpcTeam(); }
 
     uint8 GetTeamIndex(uint8 globalPetId) { return globalPetId < PET_BATTLE_MAX_TEAM_PETS ? PET_BATTLE_TEAM_CHALLANGER : PET_BATTLE_TEAM_OPPONENT; }
 
@@ -457,12 +477,15 @@ public:
     void Update(uint32 diff);
 
     void Create(PetBattleRequest const& request);
+
+    // checks on the player that every way of starting a battle shares; reason is a PetBattleRequestReason
+    bool CanStartBattle(Player* player, uint8& reason) const;
     void Remove(PetBattle* petBattle);
 
     void ForfietBattle(uint64 guid);
     void ForfietBattle(PetBattle* petBattle, PetBattleTeam* team);
 
-    PetBattle* GetPlayerPetBattle(uint64 guid);
+    PetBattle* GetPlayerPetBattle(uint64 guid) const;
 
 private:
     uint32 m_globalPetBattleId;

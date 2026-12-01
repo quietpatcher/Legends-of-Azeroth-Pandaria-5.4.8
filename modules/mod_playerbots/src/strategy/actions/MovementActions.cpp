@@ -35,6 +35,7 @@
 #include "SharedDefines.h"
 #include "SpellAuraEffects.h"
 #include "CellImpl.h"
+#include "ChaseMovementGenerator.h"
 #include "DynamicObject.h"
 #include "GridNotifiers.h"
 #include "GridNotifiersImpl.h"
@@ -164,10 +165,50 @@ bool MovementAction::ReachCombatTo(Unit* target, float distance)
     float ty = target->GetPositionY();
     float tz = target->GetPositionZ();
     float combatDistance = bot->GetCombatReach() + target->GetCombatReach();
+    bool const meleeReach = distance <= sPlayerbotAIConfig->meleeDistance;
     distance += combatDistance;
 
     if (bot->GetExactDist(tx, ty, tz) <= distance)
         return false;
+
+    // A melee bot that closes in on its victim uses the chase generator. The point move below ends where the target stood
+    // when it was ordered: behind a target that moves the bot stops there (a point move also stops the running spline
+    // before it starts) and gets the next short point move on a later AI tick, so it advances in stop-and-go steps.
+    // The chase generator follows the target itself, and MotionMaster::MoveChase keeps a running chase when a bot asks
+    // for it again with the same parameters; these are the parameters BotLife uses for its melee chases.
+    if (meleeReach && bot->GetVictim() == target && !bot->GetVehicle() && !PlayerBotSpec::IsRanged(bot))
+    {
+        if (IsWaitingForLastMove(MovementPriority::MOVEMENT_COMBAT))
+            return false;
+
+        // Rogues and cat druids go behind a target that fights someone else (Backstab, Shred, Ravage, Ambush); the
+        // others take the front arc. A target that chases the bot itself makes the chase ignore the angle.
+        bool const fromBehind = target->GetVictim() != bot
+            && (bot->GetClass() == CLASS_ROGUE || (bot->GetClass() == CLASS_DRUID && bot->GetShapeshiftForm() == FORM_CAT));
+        float const angle = fromBehind ? float(M_PI) : 0.0f;
+        MotionMaster* mm = bot->GetMotionMaster();
+        if (mm->GetCurrentMovementGeneratorType() == CHASE_MOTION_TYPE)
+        {
+            ChaseMovementGenerator const* chase = dynamic_cast<ChaseMovementGenerator const*>(mm->GetCurrentMovementGenerator());
+            if (chase && chase->HasSameParameters(target, ChaseRange(0.0f), ChaseAngle(angle)))
+            {
+                if (bot->HasUnitState(UNIT_STATE_CHASE_MOVE) && !bot->movespline->Finalized())
+                    return false;   // already on its way: leave this AI tick to the other actions
+                // casting, rooted or stunned: the chase moves on by itself afterwards; within melee range: nothing to do
+                if (bot->IsNonMeleeSpellCasted(false) || bot->HasUnitState(UNIT_STATE_NOT_MOVE) || bot->IsWithinMeleeRange(target))
+                    return false;
+                // out of reach and standing still: a chase that was stopped from outside (StopMoving) only starts again
+                // when its target moves, and MoveChase would keep it as it is
+                mm->Clear();
+            }
+        }
+
+        UpdateMovementState();
+        if (bot->IsSitState())
+            bot->SetStandState(UNIT_STAND_STATE_STAND);
+        mm->MoveChase(target, 0.0f, angle);
+        return true;
+    }
 
     PathGenerator path(bot);
     path.CalculatePath(tx, ty, tz, false);

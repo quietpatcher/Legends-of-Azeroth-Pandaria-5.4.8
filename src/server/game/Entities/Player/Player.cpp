@@ -18256,7 +18256,11 @@ void Player::QuestObjectiveSatisfy(uint32 objectId, uint32 amount, uint8 type, u
                     m_questObjectiveStatus[questObjective.ID] += addCounter;
                     MarkQuestObjectiveToSave(questId, questObjective.ID);
 
-                    SendQuestUpdateAddCredit(quest, &questObjective, ObjectGuid(guid), currentCounter, addCounter);
+                    // the client keeps a "win a pet battle against this NPC" objective as a flag in the quest log slot, not as a counter
+                    if (questObjective.Type == QUEST_OBJECTIVE_WINPETBATTLEAGAINSTNPC)
+                        SendQuestUpdateAddCreditSimple(quest, &questObjective);
+                    else
+                        SendQuestUpdateAddCredit(quest, &questObjective, ObjectGuid(guid), currentCounter, addCounter);
                 }
                 if (CanCompleteQuest(questId))
                     CompleteQuest(questId);
@@ -20467,7 +20471,14 @@ void Player::_LoadQuestObjectiveStatus(PreparedQueryResult result)
                 {
                     if (objective.ID == objectiveId)
                     {
-                        SetQuestSlotCounter(i, objective.StorageIndex, amount);
+                        if (objective.Type == QUEST_OBJECTIVE_WINPETBATTLEAGAINSTNPC)
+                        {
+                            // flag objective: the client reads it from the quest log slot state
+                            if (amount && objective.StorageIndex >= 0)
+                                SetQuestSlotState(i, 256 << objective.StorageIndex);
+                        }
+                        else
+                            SetQuestSlotCounter(i, objective.StorageIndex, amount);
                         break;
                     }
                 }

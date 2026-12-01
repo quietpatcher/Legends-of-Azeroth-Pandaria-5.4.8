@@ -700,6 +700,14 @@ void WorldSession::HandlePetBattleRequestWild(WorldPacket& recvData)
     if (hasLocationResult)
         recvData >> petBattleRequest.LocationResult;
 
+    // reference for the positions a tamer battle has to make up itself (the client only sends them for a wild battle)
+    TC_LOG_INFO("server.battlepets", "Wild battle request: player {} at {:.1f} {:.1f} {:.1f} o {:.2f}, team0 {:.1f} {:.1f} {:.1f}, team1 {:.1f} {:.1f} {:.1f}, origin {:.1f} {:.1f} {:.1f}, facing {:.2f} ({}), location result {}",
+        GetPlayer()->GetGUID().GetCounter(), GetPlayer()->GetPositionX(), GetPlayer()->GetPositionY(), GetPlayer()->GetPositionZ(), GetPlayer()->GetOrientation(),
+        petBattleRequest.TeamPositions[0].x, petBattleRequest.TeamPositions[0].y, petBattleRequest.TeamPositions[0].z,
+        petBattleRequest.TeamPositions[1].x, petBattleRequest.TeamPositions[1].y, petBattleRequest.TeamPositions[1].z,
+        petBattleRequest.BattleOrigin.x, petBattleRequest.BattleOrigin.y, petBattleRequest.BattleOrigin.z,
+        petBattleRequest.BattleFacing, hasBattleFacing ? "sent" : "not sent", petBattleRequest.LocationResult);
+
     // check if player is dead
     if (!GetPlayer()->IsAlive())
     {

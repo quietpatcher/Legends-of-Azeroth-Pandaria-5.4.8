@@ -361,6 +361,7 @@ public:
 // -------------------------------------------------------------------------------
 
     void InitialiseAbilities(bool wild = false);
+    void SetFixedAbilities(uint32 const* abilityIds);
 
     void SetBattleInfo(PetBattleTeamIndex teamIndex, int8 globalPetId);
 

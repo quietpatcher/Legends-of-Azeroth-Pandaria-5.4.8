@@ -165,6 +165,26 @@ void BattlePet::InitialiseAbilities(bool wild)
     }
 }
 
+// Fixed ability set of a pet tamer's pet: one ability id per slot, 0 leaves the slot empty.
+// Unlike InitialiseAbilities the level requirement of the species is not applied: the set comes from battle_pet_npc_team.
+void BattlePet::SetFixedAbilities(uint32 const* abilityIds)
+{
+    for (uint8 i = 0; i < BATTLE_PET_MAX_ABILITIES; ++i)
+    {
+        Abilities[i].reset();
+
+        if (!abilityIds[i] || !sBattlePetAbilityStore.LookupEntry(abilityIds[i]))
+            continue;
+
+        auto battlePetAbility = new BattlePetAbility();
+        battlePetAbility->AbilityId = abilityIds[i];
+        battlePetAbility->OnCooldown = false;
+        battlePetAbility->Cooldown = 0;
+        battlePetAbility->Lockdown = 0;
+        Abilities[i].reset(battlePetAbility);
+    }
+}
+
 void BattlePet::SetBattleInfo(PetBattleTeamIndex teamIndex, int8 globalPetId)
 {
     ASSERT(globalPetId >= 0);

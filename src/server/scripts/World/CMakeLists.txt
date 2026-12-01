@@ -24,6 +24,7 @@ set(scripts_STAT_SRCS
   World/item_scripts.cpp
   World/mob_generic_creature.cpp
   World/npc_innkeeper.cpp
+  World/npc_pet_battle_tamer.cpp
   World/npc_professions.cpp
   World/npc_taxi.cpp
   World/npcs_special.cpp

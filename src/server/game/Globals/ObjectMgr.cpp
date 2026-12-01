@@ -10672,6 +10672,117 @@ void ObjectMgr::LoadBattlePetItemToSpeciesData()
     TC_LOG_INFO("server.loading", ">> Loaded {} Battle Pet quality definitions in {} ms.", count, GetMSTimeDiffToNow(oldMSTime));
 }
 
+// Teams of the pet tamer NPCs. Every value BattlePet::Initialise and the battle packets rely on is checked here,
+// a row that fails is skipped so a battle never starts with a pet that cannot be built.
+void ObjectMgr::LoadBattlePetNpcTeams()
+{
+    uint32 oldMSTime = getMSTime();
+
+    _battlePetNpcTeamStore.clear();
+
+    //                                               0      1     2        3      4        5      6         7         8
+    QueryResult result = WorldDatabase.Query("SELECT entry, slot, species, level, quality, breed, ability1, ability2, ability3 FROM `battle_pet_npc_team` ORDER BY entry, slot");
+    if (!result)
+    {
+        TC_LOG_INFO("server.loading", ">> Loaded 0 Battle Pet NPC team members. DB table `battle_pet_npc_team` is empty.");
+        return;
+    }
+
+    uint32 count = 0;
+    do
+    {
+        Field* fields = result->Fetch();
+
+        uint32 entry = fields[0].GetUInt32();
+
+        BattlePetNpcTeamMember member;
+        member.Slot         = fields[1].GetUInt8();
+        member.Species      = fields[2].GetUInt16();
+        member.Level        = fields[3].GetUInt8();
+        member.Quality      = fields[4].GetUInt8();
+        member.Breed        = fields[5].GetUInt8();
+        member.Abilities[0] = fields[6].GetUInt32();
+        member.Abilities[1] = fields[7].GetUInt32();
+        member.Abilities[2] = fields[8].GetUInt32();
+
+        if (!GetCreatureTemplate(entry))
+        {
+            TC_LOG_ERROR("sql.sql", "Creature {} defined in `battle_pet_npc_team` does not exist, skipped.", entry);
+            continue;
+        }
+
+        if (member.Slot >= 3)
+        {
+            TC_LOG_ERROR("sql.sql", "`battle_pet_npc_team` entry {} has invalid slot {} (0-2), skipped.", entry, member.Slot);
+            continue;
+        }
+
+        auto speciesEntry = sBattlePetSpeciesStore.LookupEntry(member.Species);
+        if (!speciesEntry || speciesEntry->FamilyId >= 10)
+        {
+            TC_LOG_ERROR("sql.sql", "`battle_pet_npc_team` entry {} slot {} has species {} that does not exist or has an invalid family, skipped.", entry, member.Slot, member.Species);
+            continue;
+        }
+
+        // the battle pet takes its display from the creature of the species
+        CreatureTemplate const* speciesCreature = GetCreatureTemplate(speciesEntry->NpcId);
+        if (!speciesCreature || !speciesCreature->GetModelByIdx(0))
+        {
+            TC_LOG_ERROR("sql.sql", "`battle_pet_npc_team` entry {} slot {}: creature {} of species {} does not exist or has no model, skipped.", entry, member.Slot, speciesEntry->NpcId, member.Species);
+            continue;
+        }
+
+        if (!member.Level || member.Level > 25)
+        {
+            TC_LOG_ERROR("sql.sql", "`battle_pet_npc_team` entry {} slot {} has invalid level {} (1-25), skipped.", entry, member.Slot, member.Level);
+            continue;
+        }
+
+        if (!sBattlePetBreedQualityStore.LookupEntry(7 + member.Quality))
+        {
+            TC_LOG_ERROR("sql.sql", "`battle_pet_npc_team` entry {} slot {} has invalid quality {} (0-5), skipped.", entry, member.Slot, member.Quality);
+            continue;
+        }
+
+        if (member.Breed && sBattlePetBreedSet.find(member.Breed) == sBattlePetBreedSet.end())
+        {
+            TC_LOG_ERROR("sql.sql", "`battle_pet_npc_team` entry {} slot {} has breed {} that does not exist, skipped.", entry, member.Slot, member.Breed);
+            continue;
+        }
+
+        // every ability must exist and belong to the species (BattlePetSpeciesXAbility); slot 1 must be filled
+        bool validAbilities = member.Abilities[0] != 0;
+        auto speciesAbilities = db2::GetAbilitiesForPetSpecies(member.Species);
+        for (uint8 i = 0; i < 3 && validAbilities; ++i)
+        {
+            uint32 abilityId = member.Abilities[i];
+            if (!abilityId)
+                continue;
+
+            bool found = false;
+            if (speciesAbilities && sBattlePetAbilityStore.LookupEntry(abilityId))
+                for (auto&& abilityPair : *speciesAbilities)
+                    if ((abilityPair.FirstTier && abilityPair.FirstTier->AbilityId == abilityId) || (abilityPair.SecondTier && abilityPair.SecondTier->AbilityId == abilityId))
+                        found = true;
+
+            if (!found)
+            {
+                TC_LOG_ERROR("sql.sql", "`battle_pet_npc_team` entry {} slot {}: ability {} does not exist or does not belong to species {}, skipped.", entry, member.Slot, abilityId, member.Species);
+                validAbilities = false;
+            }
+        }
+
+        if (!validAbilities)
+            continue;
+
+        _battlePetNpcTeamStore[entry].push_back(member);
+        count++;
+    }
+    while (result->NextRow());
+
+    TC_LOG_INFO("server.loading", ">> Loaded {} Battle Pet NPC team members for {} pet tamers in {} ms.", count, _battlePetNpcTeamStore.size(), GetMSTimeDiffToNow(oldMSTime));
+}
+
 uint8 ObjectMgr::BattlePetGetRandomBreed(uint32 speciesId) const
 {
     for (auto mapCitr = _battlePetBreedXSpeciesStore.begin(); mapCitr != _battlePetBreedXSpeciesStore.end(); mapCitr++)

@@ -1,0 +1,11 @@
+-- Rollback: rollback_2026_11_30_04_world.sql (the two creature_queststarter rows are put back):
+--   DELETE FROM `creature_queststarter` WHERE (`id`=11063 AND `quest`=27385) OR (`id`=10667 AND `quest`=27386);
+--   INSERT INTO `creature_queststarter` (`id`,`quest`) VALUES (11063,27385),(10667,27386);
+-- Entities: quests 27385 Uncle Carlin and 27386 A Strange Historian (Eastern Plaguelands, "Rewriting the Battle of Darrowshire");
+--   creatures 10926 Pamela Redpath, 11063 Carlin Redpath, 10667 Chromie.
+-- Cause: Carlin Redpath also offered Uncle Carlin 27385, which ends at himself, and Chromie also offered A Strange Historian 27386,
+--   which ends at herself. Each quest keeps its one real giver: 27385 starts at Pamela Redpath 10926, 27386 at Carlin Redpath 11063.
+-- Source: Wowhead MoP Classic, quest 27385 "Start: Pamela Redpath" and quest 27386 "Start: Carlin Redpath"; the Cataclysm Preservation
+--   Project world database (4.3.4) has neither 11063 -> 27385 nor 10667 -> 27386 in creature_queststarter.
+-- Taken from 1LineAtaTime commit 694eedb07 (third statement only). Not touched: ExclusiveGroup and PrevQuestID of the chain.
+DELETE FROM `creature_queststarter` WHERE (`id`=11063 AND `quest`=27385) OR (`id`=10667 AND `quest`=27386);

@@ -37,6 +37,7 @@ EndContentData */
 #include "GameObjectAI.h"
 #include "ObjectMgr.h"
 #include "MoveSpline.h"
+#include "MoveSplineInit.h"
 
 /*######
 ## npc_deathstalker_erland
@@ -1770,23 +1771,72 @@ enum Lordaeron
 Position const LordaeronStartPos = { 1381.35f, 1040.73f, 54.4004f };
 
 // The ride to the Sepulcher: the road over the bridge, as Sylvanas' horse ran it (waypoint path 450570 of TrinityCore PR #28340,
-// nodes 1-44, then its last move to the Sepulcher). The first entry is the place the horse is summoned (a spline starts from the
-// current position of the mover)
+// nodes 1-44, then its last move to the Sepulcher). Those 46 nodes are up to 48 yards apart and meet at angles of up to 77 degrees,
+// so the road is laid out here as a rounded curve through them, one point every 4 yards: the height of each point is the ground
+// of the server map at that spot and, on the bridge over the river, the deck of the bridge in the navigation mesh. The first
+// entry is the place the horse is summoned (a spline starts from the current position of the mover)
 Position const LordaeronRoute[] =
 {
-    { 1381.35f, 1040.73f, 54.4004f },
-    { 1361.34f, 1026.57f, 52.7564f }, { 1341.41f, 1015.48f, 54.5546f }, { 1326.32f, 1011.06f, 54.5992f }, { 1310.18f, 1039.85f, 54.5992f },
-    { 1284.02f, 1074.41f, 53.3174f }, { 1271.46f, 1090.13f, 52.2455f }, { 1252.99f, 1106.65f, 51.4217f }, { 1222.99f, 1130.19f, 50.4758f },
-    { 1212.30f, 1138.05f, 50.4684f }, { 1202.34f, 1144.84f, 49.5920f }, { 1177.26f, 1162.18f, 48.9129f }, { 1147.52f, 1182.80f, 48.2925f },
-    { 1113.01f, 1204.53f, 46.7171f }, { 1090.95f, 1220.55f, 46.3405f }, { 1069.73f, 1242.65f, 46.2058f }, { 1049.10f, 1263.08f, 46.0836f },
-    { 1020.50f, 1286.14f, 45.9548f }, {  998.104f, 1299.97f, 45.8613f }, {  962.071f, 1322.14f, 46.1340f }, {  932.884f, 1340.81f, 47.1454f },
-    {  912.49f, 1349.20f, 48.3521f }, {  883.944f, 1356.02f, 51.5032f }, {  864.58f, 1361.52f, 54.6625f }, {  816.589f, 1361.97f, 56.8560f },
-    {  796.295f, 1362.45f, 60.7326f }, {  768.406f, 1362.56f, 65.9252f }, {  738.898f, 1360.21f, 70.7869f }, {  719.656f, 1352.28f, 73.8382f },
-    {  711.545f, 1347.76f, 75.2224f }, {  699.997f, 1335.61f, 77.6982f }, {  685.394f, 1323.57f, 79.4473f }, {  667.123f, 1311.57f, 81.7130f },
-    {  645.257f, 1302.21f, 84.9805f }, {  637.26f, 1308.36f, 84.6332f }, {  624.309f, 1330.15f, 84.6460f }, {  610.80f, 1356.02f, 87.0058f },
-    {  596.417f, 1387.09f, 90.5174f }, {  583.141f, 1415.35f, 95.7118f }, {  572.297f, 1434.98f, 100.203f }, {  550.889f, 1457.77f, 106.652f },
-    {  532.182f, 1475.22f, 114.478f }, {  516.007f, 1488.57f, 121.406f }, {  505.278f, 1507.11f, 126.695f }, {  501.087f, 1524.91f, 128.901f },
-    {  499.185f, 1549.9855f, 129.094f }
+    { 1381.35f, 1040.73f, 54.32f }, { 1378.11f, 1038.38f, 52.99f }, { 1374.86f, 1036.05f, 51.43f }, { 1371.61f, 1033.72f, 51.31f }, { 1368.33f, 1031.43f, 51.41f },
+    { 1365.03f, 1029.18f, 52.93f }, { 1361.69f, 1026.98f, 52.78f }, { 1358.31f, 1024.84f, 52.56f }, { 1354.89f, 1022.77f, 52.41f }, { 1351.42f, 1020.78f, 52.57f },
+    { 1347.91f, 1018.88f, 53.12f }, { 1344.36f, 1017.08f, 53.98f }, { 1340.77f, 1015.45f, 54.57f }, { 1337.16f, 1014.11f, 54.62f }, { 1333.59f, 1013.26f, 54.60f },
+    { 1330.14f, 1013.15f, 54.60f }, { 1326.93f, 1013.95f, 54.60f }, { 1324.07f, 1015.68f, 54.60f }, { 1321.61f, 1018.20f, 54.60f }, { 1319.49f, 1021.29f, 54.60f },
+    { 1317.61f, 1024.70f, 54.60f }, { 1315.86f, 1028.25f, 54.60f }, { 1314.10f, 1031.83f, 54.60f }, { 1312.27f, 1035.38f, 54.60f }, { 1310.32f, 1038.85f, 54.60f },
+    { 1308.23f, 1042.25f, 54.60f }, { 1306.03f, 1045.58f, 54.60f }, { 1303.73f, 1048.85f, 54.60f }, { 1301.37f, 1052.07f, 54.47f }, { 1298.97f, 1055.27f, 54.33f },
+    { 1296.54f, 1058.45f, 54.21f }, { 1294.08f, 1061.61f, 53.95f }, { 1291.62f, 1064.76f, 53.84f }, { 1289.15f, 1067.91f, 53.67f }, { 1286.69f, 1071.06f, 53.51f },
+    { 1284.23f, 1074.21f, 53.33f }, { 1281.76f, 1077.36f, 53.15f }, { 1279.29f, 1080.50f, 52.87f }, { 1276.77f, 1083.61f, 52.49f }, { 1274.18f, 1086.65f, 52.35f },
+    { 1271.51f, 1089.62f, 52.27f }, { 1268.75f, 1092.49f, 52.04f }, { 1265.89f, 1095.28f, 51.73f }, { 1262.96f, 1098.00f, 51.52f }, { 1259.97f, 1100.65f, 51.43f },
+    { 1256.94f, 1103.26f, 51.42f }, { 1253.88f, 1105.84f, 51.42f }, { 1250.80f, 1108.39f, 51.42f }, { 1247.70f, 1110.92f, 51.01f }, { 1244.58f, 1113.42f, 50.84f },
+    { 1241.45f, 1115.91f, 50.84f }, { 1238.30f, 1118.38f, 50.57f }, { 1235.14f, 1120.84f, 50.48f }, { 1231.98f, 1123.29f, 50.48f }, { 1228.81f, 1125.73f, 50.48f },
+    { 1225.62f, 1128.15f, 50.48f }, { 1222.43f, 1130.56f, 50.48f }, { 1219.22f, 1132.94f, 50.48f }, { 1215.99f, 1135.30f, 50.48f }, { 1212.73f, 1137.63f, 50.48f },
+    { 1209.46f, 1139.93f, 50.20f }, { 1206.18f, 1142.22f, 49.74f }, { 1202.88f, 1144.49f, 49.58f }, { 1199.59f, 1146.75f, 49.58f }, { 1196.29f, 1149.02f, 49.49f },
+    { 1193.00f, 1151.29f, 49.40f }, { 1189.71f, 1153.57f, 49.25f }, { 1186.42f, 1155.84f, 49.16f }, { 1183.13f, 1158.12f, 49.16f }, { 1179.84f, 1160.40f, 49.00f },
+    { 1176.56f, 1162.69f, 48.93f }, { 1173.28f, 1164.98f, 48.75f }, { 1170.00f, 1167.27f, 48.75f }, { 1166.72f, 1169.56f, 48.68f }, { 1163.44f, 1171.86f, 48.57f },
+    { 1160.16f, 1174.14f, 48.43f }, { 1156.86f, 1176.42f, 48.46f }, { 1153.56f, 1178.67f, 48.45f }, { 1150.24f, 1180.90f, 48.33f }, { 1146.90f, 1183.11f, 48.27f },
+    { 1143.55f, 1185.29f, 47.92f }, { 1140.18f, 1187.44f, 47.95f }, { 1136.79f, 1189.57f, 47.80f }, { 1133.40f, 1191.68f, 47.70f }, { 1130.00f, 1193.79f, 47.44f },
+    { 1126.60f, 1195.90f, 47.34f }, { 1123.21f, 1198.03f, 47.27f }, { 1119.83f, 1200.17f, 47.09f }, { 1116.47f, 1202.34f, 46.94f }, { 1113.12f, 1204.53f, 46.72f },
+    { 1109.80f, 1206.75f, 46.70f }, { 1106.49f, 1209.01f, 46.49f }, { 1103.22f, 1211.31f, 46.40f }, { 1099.99f, 1213.66f, 46.39f }, { 1096.81f, 1216.08f, 46.38f },
+    { 1093.70f, 1218.59f, 46.37f }, { 1090.67f, 1221.19f, 46.34f }, { 1087.73f, 1223.88f, 46.32f }, { 1084.86f, 1226.66f, 46.31f }, { 1082.06f, 1229.51f, 46.29f },
+    { 1079.30f, 1232.41f, 46.27f }, { 1076.56f, 1235.32f, 46.26f }, { 1073.82f, 1238.24f, 46.23f }, { 1071.08f, 1241.15f, 46.22f }, { 1068.31f, 1244.04f, 46.19f },
+    { 1065.53f, 1246.91f, 46.18f }, { 1062.73f, 1249.77f, 46.17f }, { 1059.91f, 1252.61f, 46.14f }, { 1057.06f, 1255.42f, 46.12f }, { 1054.18f, 1258.19f, 46.12f },
+    { 1051.27f, 1260.93f, 46.09f }, { 1048.31f, 1263.63f, 46.07f }, { 1045.32f, 1266.28f, 46.07f }, { 1042.30f, 1268.90f, 46.04f }, { 1039.24f, 1271.47f, 46.03f },
+    { 1036.15f, 1274.02f, 46.01f }, { 1033.04f, 1276.53f, 46.01f }, { 1029.89f, 1279.00f, 45.99f }, { 1026.71f, 1281.42f, 45.98f }, { 1023.49f, 1283.79f, 45.96f },
+    { 1020.23f, 1286.11f, 45.95f }, { 1016.93f, 1288.35f, 45.93f }, { 1013.58f, 1290.54f, 45.92f }, { 1010.19f, 1292.67f, 45.91f }, { 1006.79f, 1294.76f, 45.90f },
+    { 1003.36f, 1296.83f, 45.88f }, { 999.94f, 1298.90f, 45.86f }, { 996.52f, 1300.97f, 45.86f }, { 993.10f, 1303.05f, 45.83f }, { 989.68f, 1305.14f, 45.81f },
+    { 986.27f, 1307.22f, 45.78f }, { 982.86f, 1309.31f, 45.77f }, { 979.45f, 1311.41f, 45.76f }, { 976.04f, 1313.50f, 45.80f }, { 972.64f, 1315.60f, 45.84f },
+    { 969.24f, 1317.71f, 45.93f }, { 965.84f, 1319.83f, 46.01f }, { 962.46f, 1321.97f, 46.12f }, { 959.10f, 1324.13f, 46.22f }, { 955.75f, 1326.32f, 46.29f },
+    { 952.40f, 1328.51f, 46.33f }, { 949.06f, 1330.71f, 46.38f }, { 945.71f, 1332.89f, 46.48f }, { 942.33f, 1335.04f, 46.65f }, { 938.92f, 1337.11f, 46.79f },
+    { 935.46f, 1339.10f, 46.97f }, { 931.94f, 1340.99f, 47.18f }, { 928.36f, 1342.75f, 47.28f }, { 924.72f, 1344.40f, 47.45f }, { 921.03f, 1345.92f, 47.78f },
+    { 917.29f, 1347.33f, 48.06f }, { 913.51f, 1348.61f, 48.29f }, { 909.70f, 1349.79f, 48.51f }, { 905.85f, 1350.86f, 48.73f }, { 901.98f, 1351.85f, 49.00f },
+    { 898.09f, 1352.79f, 49.38f }, { 894.19f, 1353.70f, 49.86f }, { 890.30f, 1354.63f, 50.44f }, { 886.43f, 1355.60f, 51.09f }, { 882.57f, 1356.63f, 51.75f },
+    { 878.72f, 1357.70f, 52.41f }, { 874.87f, 1358.76f, 53.05f }, { 871.00f, 1359.74f, 53.71f }, { 867.11f, 1360.58f, 54.40f }, { 863.19f, 1361.24f, 54.78f },
+    { 859.23f, 1361.71f, 55.51f }, { 855.26f, 1362.02f, 55.67f }, { 851.27f, 1362.19f, 55.71f }, { 847.27f, 1362.28f, 55.82f }, { 843.27f, 1362.29f, 55.97f },
+    { 839.27f, 1362.26f, 56.07f }, { 835.27f, 1362.21f, 56.25f }, { 831.27f, 1362.15f, 56.36f }, { 827.27f, 1362.09f, 56.45f }, { 823.27f, 1362.06f, 56.52f },
+    { 819.27f, 1362.05f, 56.29f }, { 815.27f, 1362.07f, 57.16f }, { 811.27f, 1362.13f, 58.07f }, { 807.27f, 1362.20f, 58.88f }, { 803.27f, 1362.29f, 59.58f },
+    { 799.27f, 1362.37f, 60.24f }, { 795.27f, 1362.45f, 60.91f }, { 791.27f, 1362.52f, 61.65f }, { 787.27f, 1362.58f, 62.39f }, { 783.27f, 1362.62f, 63.06f },
+    { 779.27f, 1362.64f, 63.75f }, { 775.27f, 1362.62f, 64.52f }, { 771.27f, 1362.56f, 65.33f }, { 767.28f, 1362.48f, 66.16f }, { 763.28f, 1362.36f, 66.98f },
+    { 759.28f, 1362.19f, 67.72f }, { 755.29f, 1361.97f, 68.38f }, { 751.31f, 1361.66f, 68.99f }, { 747.35f, 1361.22f, 69.57f }, { 743.41f, 1360.61f, 70.14f },
+    { 739.53f, 1359.80f, 70.70f }, { 735.69f, 1358.76f, 71.23f }, { 731.92f, 1357.50f, 71.77f }, { 728.21f, 1356.06f, 72.34f }, { 724.57f, 1354.45f, 72.99f },
+    { 721.00f, 1352.69f, 73.63f }, { 717.53f, 1350.76f, 74.21f }, { 714.20f, 1348.63f, 74.79f }, { 711.03f, 1346.28f, 75.38f }, { 708.02f, 1343.71f, 76.07f },
+    { 705.12f, 1341.00f, 76.74f }, { 702.26f, 1338.22f, 77.31f }, { 699.38f, 1335.45f, 77.79f }, { 696.45f, 1332.75f, 78.24f }, { 693.44f, 1330.13f, 78.62f },
+    { 690.35f, 1327.59f, 78.97f }, { 687.21f, 1325.12f, 79.28f }, { 684.01f, 1322.73f, 79.59f }, { 680.76f, 1320.40f, 79.92f }, { 677.46f, 1318.14f, 80.27f },
+    { 674.12f, 1315.95f, 80.69f }, { 670.72f, 1313.84f, 81.15f }, { 667.29f, 1311.81f, 81.68f }, { 663.80f, 1309.85f, 82.27f }, { 660.28f, 1308.03f, 82.87f },
+    { 656.71f, 1306.41f, 83.46f }, { 653.11f, 1305.18f, 83.99f }, { 649.52f, 1304.54f, 84.44f }, { 646.03f, 1304.68f, 84.81f }, { 642.74f, 1305.70f, 85.09f },
+    { 639.71f, 1307.55f, 84.86f }, { 636.98f, 1310.06f, 84.36f }, { 634.52f, 1313.03f, 83.94f }, { 632.28f, 1316.26f, 83.83f }, { 630.19f, 1319.65f, 83.91f },
+    { 628.19f, 1323.10f, 84.12f }, { 626.25f, 1326.60f, 84.37f }, { 624.33f, 1330.11f, 84.64f }, { 622.43f, 1333.63f, 84.98f }, { 620.54f, 1337.15f, 85.29f },
+    { 618.66f, 1340.69f, 85.60f }, { 616.81f, 1344.23f, 85.87f }, { 614.98f, 1347.79f, 86.20f }, { 613.18f, 1351.36f, 86.54f }, { 611.40f, 1354.94f, 86.89f },
+    { 609.65f, 1358.54f, 87.25f }, { 607.92f, 1362.15f, 87.59f }, { 606.21f, 1365.77f, 87.96f }, { 604.53f, 1369.40f, 88.32f }, { 602.86f, 1373.03f, 88.70f },
+    { 601.19f, 1376.67f, 89.11f }, { 599.52f, 1380.31f, 89.54f }, { 597.86f, 1383.94f, 90.05f }, { 596.19f, 1387.58f, 90.59f }, { 594.51f, 1391.21f, 91.20f },
+    { 592.84f, 1394.85f, 91.80f }, { 591.16f, 1398.48f, 92.41f }, { 589.47f, 1402.10f, 93.05f }, { 587.77f, 1405.72f, 93.73f }, { 586.04f, 1409.33f, 94.45f },
+    { 584.29f, 1412.93f, 95.20f }, { 582.52f, 1416.51f, 95.96f }, { 580.71f, 1420.08f, 96.73f }, { 578.84f, 1423.61f, 97.53f }, { 576.88f, 1427.09f, 98.31f },
+    { 574.81f, 1430.50f, 99.12f }, { 572.60f, 1433.81f, 99.91f }, { 570.25f, 1437.03f, 100.70f }, { 567.75f, 1440.13f, 101.46f }, { 565.14f, 1443.15f, 102.21f },
+    { 562.44f, 1446.09f, 102.97f }, { 559.67f, 1448.98f, 103.78f }, { 556.86f, 1451.82f, 104.63f }, { 554.03f, 1454.65f, 105.54f }, { 551.17f, 1457.45f, 106.54f },
+    { 548.31f, 1460.24f, 107.61f }, { 545.42f, 1463.01f, 108.74f }, { 542.51f, 1465.75f, 109.95f }, { 539.57f, 1468.47f, 111.20f }, { 536.60f, 1471.14f, 112.48f },
+    { 533.58f, 1473.76f, 113.79f }, { 530.53f, 1476.34f, 115.13f }, { 527.45f, 1478.89f, 116.47f }, { 524.39f, 1481.45f, 117.81f }, { 521.40f, 1484.08f, 119.15f },
+    { 518.55f, 1486.84f, 120.45f }, { 515.89f, 1489.77f, 121.70f }, { 513.46f, 1492.88f, 122.89f }, { 511.24f, 1496.16f, 123.98f }, { 509.25f, 1499.59f, 124.98f },
+    { 507.48f, 1503.15f, 125.86f }, { 505.93f, 1506.80f, 126.57f }, { 504.59f, 1510.54f, 127.15f }, { 503.47f, 1514.36f, 127.62f }, { 502.54f, 1518.23f, 128.03f },
+    { 501.78f, 1522.14f, 128.58f }, { 501.17f, 1526.08f, 128.94f }, { 500.68f, 1530.05f, 129.13f }, { 500.29f, 1534.03f, 129.28f }, { 499.96f, 1538.01f, 129.37f },
+    { 499.69f, 1542.00f, 129.36f }, { 499.43f, 1545.99f, 129.26f }, { 499.19f, 1549.99f, 129.09f }
 };
 
 // How long each of Sylvanas' 22 lines lasts before the next one
@@ -1795,9 +1845,11 @@ Milliseconds const LordaeronTextDelays[] =
     6s, 6s, 9s, 5s, 7s, 8s, 10s, 11s, 11s, 7s, 6s, 11s, 6s, 12s, 14s, 10s, 12s, 6s, 8s, 14s, 5s, 6s
 };
 
-// 6.3564 yards a second (TrinityCore PR #28340), as a rate of the base run speed of 7: the 1186 yards take about 187 s, as long as
-// Sylvanas' story
-float const WarhorseLordaeronSpeedRate  = 6.3564f / 7.0f;
+// 6.3564 yards a second (TrinityCore PR #28340): the 1181 yards take about 186 s, as long as Sylvanas' story. The spline is given
+// this velocity itself, so the run speed of the creature template (1.14286, 8 yards a second) cannot shorten the ride; the rate
+// (of the base run speed of 7) only makes the horse gallop at the pace it moves
+float const WarhorseLordaeronVelocity   = 6.3564f;
+float const WarhorseLordaeronSpeedRate  = WarhorseLordaeronVelocity / 7.0f;
 
 // Sylvanas and the warhorse of the ride are the player's personal summons, so they are found from the player's side
 static Creature* FindLordaeronSummonOf(Player* player, uint32 entry)
@@ -1900,6 +1952,8 @@ private:
 // Summoned with her warhorse by Summon Sylvanas + Horse on accepting Lordaeron. She rides her horse (seat 0), the player's horse is
 // carried in its side seat (seat 1) and the player sits on that one, so the three move as one along the road to the Sepulcher while
 // she tells the story of the Forsaken. When they have arrived and she has finished, the player is credited and set down.
+// That the two horses move as one is how the client data has it: vehicle 1077 of her horse has a second seat (8464) without an
+// attachment point, 2.5 yards to its side, and vehicle 1076 of the player's horse has a single seat for its rider.
 struct npc_silverpine_sylvanas_windrunner_lordaeron : public ScriptedAI
 {
     npc_silverpine_sylvanas_windrunner_lordaeron(Creature* creature) : ScriptedAI(creature), _textId(0), _boardTries(0), _started(false),
@@ -2014,11 +2068,26 @@ private:
         if (Player* player = ObjectAccessor::GetPlayer(*me, _playerGUID))
             player->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_NPC);
 
-        // One spline over the road: no path search, which took the shortest way through the river instead of over the bridge
+        // One spline over the road: no path search, which took the shortest way through the river instead of over the bridge.
+        // The points are sent in full: the packed form of a monster move holds an offset of at most 256 yards from the middle
+        // of the path in 11 bits (TrinityCore, MoveSplineInitArgs::_checkPathLengths), and this road is 882 yards from end to
+        // end. Packed, 23 of the 44 old nodes in between came out 512 yards from where they were: a path of 3758 yards instead
+        // of 1186 in the same time, back and forth over the same stretch and through hills and trees
         horse->SetWalk(false);
         horse->SetSpeed(MOVE_RUN, WarhorseLordaeronSpeedRate);
         horse->GetMotionMaster()->Clear();
-        horse->GetMotionMaster()->MoveSmoothPath(POINT_LORDAERON_RIDE, LordaeronRoute, std::size(LordaeronRoute), false, false);
+        horse->GetMotionMaster()->LaunchMoveSpline([](Movement::MoveSplineInit& init)
+        {
+            Movement::PointsArray path;
+            path.reserve(std::size(LordaeronRoute));
+            for (Position const& point : LordaeronRoute)
+                path.emplace_back(point.GetPositionX(), point.GetPositionY(), point.GetPositionZ());
+
+            init.MovebyPath(path);
+            init.SetUncompressed();
+            init.SetWalk(false);
+            init.SetVelocity(WarhorseLordaeronVelocity);
+        }, POINT_LORDAERON_RIDE);
 
         _events.ScheduleEvent(EVENT_LORDAERON_TALK, 3s);
     }

@@ -418,6 +418,19 @@ struct AreaTriggerStruct
     float  target_Orientation;
 };
 
+// One pet in the team of a pet tamer NPC (world table battle_pet_npc_team), in battle order
+struct BattlePetNpcTeamMember
+{
+    uint8  Slot;
+    uint16 Species;
+    uint8  Level;
+    uint8  Quality;                                         // 0 poor .. 5 legendary
+    uint8  Breed;                                           // 0 = random breed of the species
+    uint32 Abilities[3];
+};
+
+typedef std::vector<BattlePetNpcTeamMember> BattlePetNpcTeam;
+
 struct BroadcastText
 {
     BroadcastText() : Id(0), LanguageID(0), EmoteId1(0), EmoteId2(0), EmoteId3(0),
@@ -1350,6 +1363,13 @@ class ObjectMgr
         void LoadBattlePetBreedData();
         void LoadBattlePetQualityData();
         void LoadBattlePetItemToSpeciesData();
+        void LoadBattlePetNpcTeams();
+
+        BattlePetNpcTeam const* GetBattlePetNpcTeam(uint32 creatureEntry) const
+        {
+            auto itr = _battlePetNpcTeamStore.find(creatureEntry);
+            return itr != _battlePetNpcTeamStore.end() && !itr->second.empty() ? &itr->second : nullptr;
+        }
 
         uint8 BattlePetGetRandomBreed(uint32 speciesId) const;
         uint8 BattlePetGetRandomQuality(uint32 speciesId) const;
@@ -1899,6 +1919,7 @@ class ObjectMgr
         BattlePetBreedXSpeciesMap _battlePetBreedXSpeciesStore;
         BattlePetQualityXSpeciesMap _battlePetQualityXSpeciesStore;
         BattlePetItemToSpeciesMap _battlePetItemToSpeciesStore;
+        std::unordered_map<uint32, BattlePetNpcTeam> _battlePetNpcTeamStore;
 
     private:
         void LoadScripts(ScriptsType type);

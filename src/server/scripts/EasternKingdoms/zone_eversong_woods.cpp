@@ -224,7 +224,11 @@ public:
                 Completed = true;
                 if (PlayerGUID)
                     if (Player* player = ObjectAccessor::GetPlayer(*me, PlayerGUID))
-                        player->CompleteQuest(QUEST_POWERING_OUR_DEFENSES);
+                    {
+                        // The quest asks for kill credit of the crystal itself ("Runestone Energized"). CompleteQuest alone
+                        // set the quest to complete but left that objective at 0/1.
+                        player->KilledMonsterCredit(me->GetEntry());
+                    }
 
                 me->DealDamage(me, me->GetHealth(), NULL, DIRECT_DAMAGE, SPELL_SCHOOL_MASK_NORMAL, NULL, false);
                 me->RemoveCorpse();

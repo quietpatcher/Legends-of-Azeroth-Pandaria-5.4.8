@@ -1,0 +1,11 @@
+-- Rollback: rollback_2026_11_30_05_world.sql (both spawns back to phase 1):
+--   UPDATE `creature` SET `phaseMask`=1 WHERE `guid` IN (230063,371407) AND `id`=39660 AND `phaseMask`=255;
+-- Entities: creature 39660 Spirit Healer, spawns 230063 (-8115.33 1520.22) and 371407 (-8394.45 1292.15) on Kezan (map 648, zone 4737).
+-- Cause: both spawns were in phase 1 only. A goblin leaves phase 1 early in the Kezan quest line, so a player who died
+--   later on did not see a Spirit Healer at the graveyard.
+-- Source: phase_definitions for zone 4737: the Kezan player phases are 1 (start, no row), 2, 4, 8, 16, 96 and 128; their union
+--   is 255. The Cataclysm Preservation Project world database (4.3.4) has the spawn at -8394.49 1291.91 with phaseMask 1 and
+--   PhaseId 383; that phase id does not exist in our phase setup, so the mask is used instead. In-game proof on dev: a ghost
+--   sees the healer and can resurrect in phases 1, 4 and the late phase (8, 16, 96).
+-- Not touched: Sassy Hardwrench spawn 375293.
+UPDATE `creature` SET `phaseMask`=255 WHERE `guid` IN (230063,371407) AND `id`=39660 AND `phaseMask`=1;

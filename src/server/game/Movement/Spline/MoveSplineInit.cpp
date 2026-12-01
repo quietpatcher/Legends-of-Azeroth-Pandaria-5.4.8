@@ -17,6 +17,9 @@
 
 #include "MoveSplineInit.h"
 #include <atomic>
+#include <cmath>
+#include <mutex>
+#include <unordered_set>
 #include "Log.h"
 #include "MoveSpline.h"
 #include "MovementPacketBuilder.h"
@@ -32,6 +35,55 @@ std::atomic<uint32> g_ttMoveDiagEntry{0};
 
 namespace Movement
 {
+    namespace
+    {
+        // A packed path stores every intermediate point as an offset from the middle between the first and
+        // the last point: 11 bits for x and y, 10 bits for z, in steps of 0.25 yards (ByteBuffer::appendPackXYZ,
+        // PacketBuilder::WriteLinearPath). An offset outside (-256, 256) yards on x or y, or outside (-128, 128)
+        // yards on z, wraps around and the client moves the unit through points hundreds of yards off the path.
+        // Same limits as MoveSplineInitArgs::_checkPathLengths in TrinityCore master.
+        bool FitsPackedPath(PointsArray const& path, bool cyclic)
+        {
+            constexpr float MAX_XY_OFFSET = (1 << 10) / 4.0f;
+            constexpr float MAX_Z_OFFSET = (1 << 9) / 4.0f;
+
+            size_t const count = path.size();
+            if (count < (cyclic ? 2u : 3u))
+                return true;
+
+            // a cyclic spline closes on its second point (enter_cycle), which is then packed as well
+            Vector3 const& last = cyclic ? path[1] : path[count - 1];
+            size_t const end = cyclic ? count : count - 1;
+            Vector3 const middle = (path[0] + last) / 2.0f;
+            for (size_t i = 1; i < end; ++i)
+            {
+                Vector3 const offset = middle - path[i];
+                if (std::fabs(offset.x) >= MAX_XY_OFFSET || std::fabs(offset.y) >= MAX_XY_OFFSET || std::fabs(offset.z) >= MAX_Z_OFFSET)
+                    return false;
+            }
+
+            return true;
+        }
+
+        void LogUnpackedPath(Unit const* unit, PointsArray const& path)
+        {
+            static std::mutex lock;
+            static std::unordered_set<uint32> reported;
+
+            // one line per creature entry (all players share entry 0)
+            {
+                std::lock_guard<std::mutex> guard(lock);
+                if (!reported.insert(unit->GetEntry()).second)
+                    return;
+            }
+
+            Vector3 const& first = path.front();
+            Vector3 const& last = path.back();
+            TC_LOG_WARN("server", "MoveSplineInit::Launch: path of {} (entry {}, map {}) with {} points from {:.1f} {:.1f} {:.1f} to {:.1f} {:.1f} {:.1f} does not fit the packed format, sent uncompressed",
+                unit->GetName(), unit->GetEntry(), unit->GetMapId(), path.size(), first.x, first.y, first.z, last.x, last.y, last.z);
+        }
+    }
+
     UnitMoveType SelectSpeedType(uint32 moveFlags)
     {
         if (moveFlags & MOVEMENTFLAG_FLYING)
@@ -131,6 +183,13 @@ namespace Movement
 
         if (!args.Validate(unit))
             return 0;
+
+        // safety net: a path that is too long for the packed format goes out in full floats instead
+        if (!args.flags.uncompressedPath && !FitsPackedPath(args.path, args.flags.cyclic))
+        {
+            args.flags.uncompressedPath = true;
+            LogUnpackedPath(unit, args.path);
+        }
 
         unit->m_movementInfo.SetMovementFlags(moveFlags);
         move_spline.Initialize(args);
