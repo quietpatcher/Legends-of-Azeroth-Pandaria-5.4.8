@@ -2094,6 +2094,9 @@ bool BotLifeMgr::RunPendingActions(PlayerbotAI* botAI)
             bot->SetUInt32Value(PLAYER_FIELD_XP, 0);
             BotFactory factory(bot, level);
             factory.Randomize(false);
+            // to-do 479: Randomize(false) destroyed everything worn and filled each slot in one attempt; the
+            // gear check has to look at the result also when the new level lies in the band that was checked before
+            t.gearBandChecked = 255;
             botAI->ResetStrategies();
             SetState(bot, t, BotLifeState::IDLE, getMSTime(), 0);
             RelocateForLevel(bot);
@@ -2915,8 +2918,10 @@ bool BotLifeMgr::UpdateBot(PlayerbotAI* botAI, uint32 /*elapsed*/)
             if (!IsLfgTestBot(bot->GetGUID()))
             {
                 Creature* horseman = bot->FindNearestCreature(23682, 200.0f);
+                if (!horseman || horseman->IsVisible())
+                    t.shrineReadySince = 0;
                 if (horseman && !horseman->IsVisible() && !bot->GetVictim())
-                    if (bot->FindNearestGameObject(186267, 250.0f))
+                    if (GameObject* shrine = bot->FindNearestGameObject(186267, 250.0f))
                     {
                         // (lfg-shrine-walk2) on the open ground between the shrine and the spot where the Horseman lands. The shrine
                         // stands inside a small fence: a near point of it put the lead on that fence, the Horseman could not reach
@@ -2930,7 +2935,62 @@ bool BotLifeMgr::UpdateBot(PlayerbotAI* botAI, uint32 /*elapsed*/)
                                 bot->UpdateAllowedPositionZ(waitX, waitY, waitZ);
                                 bot->GetMotionMaster()->MovePoint(0, waitX, waitY, waitZ, true);
                             }
+                            t.shrineReadySince = 0;
                             return true;
+                        }
+                        // (450-hhm) the group stands at the shrine and the player has not clicked it: the lead calls the Horseman
+                        // himself, through the same two steps as a player (gossip hello, then the option "Call the Headless Horseman",
+                        // menu 8891). Ready = every member alive, on this map, within 30 yd of the lead, out of combat, mana >= 80%
+                        // (as the test lead waits); then 45 s of grace for the player, who may click at any moment (the shrine is gone
+                        // and the Horseman visible after that, which resets the wait). Source: go_pumpkin_shrine (boss_headless_horseman.cpp),
+                        // gossip_menu_option 8891; no retail rule for bots, this is bot behaviour only.
+                        // (450-hhm2) the combat flag is NOT a ready condition: the hidden Horseman (23682, at his landing spot) keeps
+                        // the whole group flagged in combat without any fight (seen with a client: UnitAffectingCombat=1 for every bot,
+                        // no visible enemy), so "nobody in combat" never became true. Replaced by: nobody has a victim (no real fight).
+                        char const* why = nullptr;
+                        if (bot->GetVictim())
+                            why = "lead has a victim";
+                        for (GroupReference* ref = group->GetFirstMember(); ref && !why; ref = ref->next())
+                        {
+                            Player* member = ref->GetSource();
+                            if (!member || member == bot)
+                                continue;
+                            if (!member->IsAlive())
+                                why = "member dead";
+                            else if (member->FindMap() != bot->FindMap())
+                                why = "member on other map";
+                            else if (member->GetVictim())
+                                why = "member has a victim";
+                            else if (member->GetExactDist2d(bot) > 30.0f)
+                                why = "member > 30 yd";
+                            else if (member->GetMaxPower(POWER_MANA) > 0 && member->GetPowerType() == POWER_MANA
+                                && member->GetPowerPct(POWER_MANA) < 80.0f)
+                                why = "member mana < 80%";
+                        }
+                        bool const ready = !why;
+                        {
+                            // one debug line per 30 s: which ready condition fails (or that it passes, with the combat flag as seen)
+                            static uint32 lastShrineLog = 0;
+                            if (!lastShrineLog || now - lastShrineLog >= 30000)
+                            {
+                                lastShrineLog = now;
+                                TC_LOG_INFO("playerbots", "BotLife {}: shrine ready-check: {} (lead inCombat={}, wait={}ms)", bot->GetName(),
+                                    why ? why : "ready", bot->IsInCombat() ? 1 : 0, t.shrineReadySince ? now - t.shrineReadySince : 0);
+                            }
+                        }
+                        if (!ready)
+                            t.shrineReadySince = 0;
+                        else if (!t.shrineReadySince)
+                            t.shrineReadySince = now;
+                        else if (now - t.shrineReadySince >= 45000)
+                        {
+                            t.shrineReadySince = 0;
+                            bot->PlayerTalkClass->ClearMenus();
+                            sScriptMgr->OnGossipHello(bot, shrine);
+                            bool const called = sScriptMgr->OnGossipSelect(bot, shrine, GOSSIP_SENDER_MAIN, GOSSIP_ACTION_INFO_DEF);
+                            bot->PlayerTalkClass->ClearMenus();
+                            TC_LOG_INFO("playerbots", "BotLife {}: the group is ready and nobody clicked the Pumpkin Shrine - calls the Headless Horseman: {}",
+                                bot->GetName(), called ? "script took it" : "no script answer");
                         }
                     }
             }
@@ -9523,8 +9583,12 @@ bool BotLifeMgr::EnsureGear(PlayerbotAI* botAI)
             ++worn;
     // level 1-20 with fewer than 3 armor pieces worn: starter outfit into the empty slots, also
     // with natural progression and below level 5. A bot that already wears gear is not touched (empty slots only).
+    // the same when the chest or the legs are bare: cloak, belt and bracers counted as three pieces
+    // and hid a bot without robe or trousers
     bool starterGiven = false;
-    if (bot->GetLevel() <= 20 && worn < 3 && GiveStarterArmor(bot))
+    bool const bareBody = !bot->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_CHEST)
+        || !bot->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_LEGS);
+    if (bot->GetLevel() <= 20 && (worn < 3 || bareBody) && GiveStarterArmor(bot))
     {
         starterGiven = true;
         worn = 0;
@@ -9573,14 +9637,31 @@ bool BotLifeMgr::EnsureGear(PlayerbotAI* botAI)
     // with natural progression; max level stays excluded (loot only), a bot with 3+ pieces keeps natural progression.
     uint32 const maxLevelCfg = sPlayerbotAIConfig->randomBotMaxLevel;
     bool const naked = level > 20 && worn < 3 && level < maxLevelCfg;
-    if ((behind || naked) && !TakeSlot(_gearSliceStart, _gearInSlice, _gearRefillsPerHour))
+    // "fewer than 3 of 9 pieces" missed the bot that wears belt, bracers and cloak but no chest or
+    // legs: BotFactory::Randomize(false) (level balance, also a death knight sent back to 55-59) fills every slot in a single
+    // attempt and a slot without a fitting candidate stays empty; with natural progression nothing filled it afterwards. A bot
+    // above level 20 with an empty main armor slot (chest, legs, feet, hands, shoulders; head from level 25, the factory's own
+    // floor) gets that slot filled by the factory, empty slots only - what it wears is left alone. Runs at the login check and
+    // at every band check, so existing bots are repaired when they log in.
+    uint32 gaps = 0;
+    if (level > 20 && level < maxLevelCfg && !naked)
+    {
+        static uint8 const mainSlots[] = { EQUIPMENT_SLOT_CHEST, EQUIPMENT_SLOT_LEGS, EQUIPMENT_SLOT_FEET, EQUIPMENT_SLOT_HANDS,
+            EQUIPMENT_SLOT_SHOULDERS };
+        for (uint8 slot : mainSlots)
+            if (!bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
+                ++gaps;
+        if (level >= 25 && !bot->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_HEAD))
+            ++gaps;
+    }
+    if ((behind || naked || gaps) && !TakeSlot(_gearSliceStart, _gearInSlice, _gearRefillsPerHour))
         return false;
     botAI->life.gearBandChecked = uint8(level / 10);
     // at max level the factory never dresses a bot: from 90 on only loot from dungeons and raids
     // (the relevel to 90 by the level balance is the one exception, see BotFactory::Randomize, capped at MaxLevelFactoryItemLevel)
     bool const maxLevel = level >= sPlayerbotAIConfig->randomBotMaxLevel;
     // 
-    if ((worn >= 5 || (_naturalProgression && !naked) || maxLevel) && !noSpec && !behind)
+    if ((worn >= 5 || (_naturalProgression && !naked) || maxLevel) && !noSpec && !behind && !gaps)
     {
         if (!starterGiven)
             return false;
@@ -9594,11 +9675,13 @@ bool BotLifeMgr::EnsureGear(PlayerbotAI* botAI)
         factory.InitTalentsTree(false);
     if (((worn < 5 && (!_naturalProgression || naked)) || behind) && !maxLevel)
         factory.InitEquipment(true);
+    else if (gaps)
+        factory.InitEquipment(true, false, true);   // (to-do 479) empty slots only
     botAI->ResetStrategies();
     Count(BLC_GEAR_FIX);
     if (_debug)
-        TC_LOG_INFO("playerbots", "BotLife {} (lvl {}): gear fix ({} armor pieces worn, spec {})", bot->GetName(), uint32(bot->GetLevel()),
-            worn, uint32(bot->GetSpecialization()));
+        TC_LOG_INFO("playerbots", "BotLife {} (lvl {}): gear fix ({} armor pieces worn, {} main slots empty, spec {})", bot->GetName(),
+            uint32(bot->GetLevel()), worn, gaps, uint32(bot->GetSpecialization()));
     return true;
 }
 

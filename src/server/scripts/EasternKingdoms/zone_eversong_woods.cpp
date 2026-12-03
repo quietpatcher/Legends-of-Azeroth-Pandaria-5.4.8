@@ -189,6 +189,19 @@ public:
             WaveTimer = 0;
         }
 
+        // The event starts as soon as a player places the crystal (4.3.4 reference: SmartAI event "just summoned").
+        void IsSummonedBy(Unit* summoner) override
+        {
+            if (!Progress && summoner && summoner->GetTypeId() == TYPEID_PLAYER)
+            {
+                PlayerGUID = summoner->GetGUID();
+                WaveTimer = 1000;
+                EndTimer = 60000;
+                Progress = true;
+            }
+        }
+
+        // Fallback for a crystal without a player summoner; does nothing once the event runs.
         void MoveInLineOfSight(Unit* who) override
 
         {

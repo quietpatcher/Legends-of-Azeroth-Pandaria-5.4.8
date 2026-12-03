@@ -309,6 +309,7 @@ struct BotLifeInfo
     // party (set by BotLifeMgr on the world thread): 0 = none, see BotLifePartyType
     uint8 party = 0;
     uint32 partyWaitSince = 0;
+    uint32 shrineReadySince = 0;    // (450-hhm) ms since the group stands ready at the Pumpkin Shrine (0 = not ready)
     uint32 realWaitSince = 0;        // lead bot of a dungeon finder group waits for the real player since (0 = not waiting)
     bool realWaitGaveUp = false;     // the 5 minute time-out ran out; reset once the player is within reach again
     uint8 realWaitRounds = 0;        // run3: how often the wait was taken up again after a time-out (then 90 s per round)

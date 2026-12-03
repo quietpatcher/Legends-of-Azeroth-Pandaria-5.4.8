@@ -574,7 +574,7 @@ bool BotFactory::CanEquipItem(ItemTemplate const* proto)
     return true;
 }
 
-void BotFactory::InitEquipment(bool incremental, bool second_chance)
+void BotFactory::InitEquipment(bool incremental, bool second_chance, bool emptyOnly)
 {
     std::unordered_map<uint8, std::vector<uint32>> items;
     uint32 blevel = bot->GetLevel();
@@ -598,6 +598,10 @@ void BotFactory::InitEquipment(bool incremental, bool second_chance)
             continue;
 
         Item* oldItem = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+        // to-do 479: with emptyOnly a worn piece stays as it is (natural progression), only gaps are filled
+        if (oldItem && emptyOnly)
+            continue;
+
         if (oldItem && second_chance)
         {
             bot->DestroyItem(INVENTORY_SLOT_BAG_0, slot, true);

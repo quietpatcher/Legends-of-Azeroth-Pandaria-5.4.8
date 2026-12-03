@@ -2183,6 +2183,7 @@ enum AgathaFenrisIsle
     EVENT_AGATHA_FLEE                           = 6,
     EVENT_AGATHA_ARRIVED                        = 7,
     EVENT_AGATHA_CHECK_CAMERA                   = 8,
+    EVENT_AGATHA_FLEE_OPEN_AIR                  = 9,
 
     ACTION_AGATHA_NO_ESCAPE_START               = 1,
     ACTION_AGATHA_RUN_TALK                      = 2,
@@ -2191,14 +2192,46 @@ enum AgathaFenrisIsle
 
     DATA_AGATHA_SCENE_STARTED                   = 1,
 
-    PATH_AGATHA_TO_FORSAKEN                     = 449510,
-
-    // Indexes in the path
-    WAYPOINT_SPEED_UP                           = 13,
-    WAYPOINT_ARRIVED_TO_FORSAKEN                = 18,
-
-    POINT_AGATHA_BACK_FRONTYARD                 = 1
+    POINT_AGATHA_BACK_FRONTYARD                 = 1,
+    POINT_AGATHA_FLEE_KEEP                      = 2,
+    POINT_AGATHA_FLEE_OPEN_AIR                  = 3
 };
+
+// The flight out of Fenris Keep to Forsaken High Command, from waypoint path 449510. The waypoint generator sends every node as a
+// straight spline of its own and only starts the next one after it has seen the arrival, so the carry stopped at each of the 18
+// nodes and turned on the spot in the eight right-angle corners of the keep. Each part is now flown as one smooth spline (sent in
+// full floats: the second part spans 525 yd and would not fit the packed format). The first element of each array only stands in
+// for her position at the start, the launch replaces it. Nodes 0 and 1 are left out: they lead to the spot above the yard where
+// she already waits during the scene, flying to them first made her turn back on herself before leaving.
+Position const AgathaFleeKeepPath[] =
+{
+    { 982.570f, 671.040f, 77.2980f }, // start, AgathaBackFrontyardPos
+    { 984.573f, 670.793f, 75.4262f }, // node 2
+    { 997.752f, 671.819f, 69.7039f },
+    { 998.248f, 683.655f, 70.2039f },
+    { 1012.42f, 684.455f, 65.1761f },
+    { 1011.69f, 695.212f, 60.9817f },
+    { 996.165f, 694.927f, 60.9817f },
+    { 995.677f, 709.804f, 60.9817f },
+    { 982.948f, 711.526f, 60.9817f },
+    { 983.938f, 689.569f, 60.2873f },
+    { 961.075f, 688.958f, 60.2873f },
+    { 933.366f, 687.901f, 70.0651f },
+    { 871.441f, 700.913f, 91.8428f }  // node 13, above the keep
+};
+
+Position const AgathaFleeOpenAirPath[] =
+{
+    { 871.441f, 700.913f, 91.8428f }, // start, node 13
+    { 843.257f, 730.168f, 99.0837f }, // node 14
+    { 891.191f, 859.995f, 99.0837f },
+    { 1167.72f, 992.175f, 99.0837f },
+    { 1343.00f, 1029.57f, 62.7226f },
+    { 1367.74f, 1034.35f, 54.1671f }  // node 18, Forsaken High Command
+};
+
+// The delay of node 13 in the waypoint path: she hangs above the keep for a moment before the fast part
+Milliseconds const AgathaFleeHoverTime = 1200ms;
 
 float const AgathaFleeSpeedRate     = 7.7937083f / 7.0f;
 float const AgathaFastFleeSpeedRate = 15.880999f / 7.0f;
@@ -2309,12 +2342,13 @@ struct npc_silverpine_agatha_fenris_isle : public ScriptedAI
 
     void MovementInform(uint32 type, uint32 pointId) override
     {
-        if (type != WAYPOINT_MOTION_TYPE || !_fleeing)
+        if (type != EFFECT_MOTION_TYPE || !_fleeing)
             return;
 
-        if (pointId == WAYPOINT_SPEED_UP)
-            SetFlightSpeedRate(AgathaFastFleeSpeedRate);
-        else if (pointId == WAYPOINT_ARRIVED_TO_FORSAKEN)
+        // The next part is started from an event: this call comes from the movement generator that is being finished
+        if (pointId == POINT_AGATHA_FLEE_KEEP)
+            _events.ScheduleEvent(EVENT_AGATHA_FLEE_OPEN_AIR, AgathaFleeHoverTime);
+        else if (pointId == POINT_AGATHA_FLEE_OPEN_AIR)
             _events.ScheduleEvent(EVENT_AGATHA_ARRIVED, 100ms);
     }
 
@@ -2388,9 +2422,18 @@ struct npc_silverpine_agatha_fenris_isle : public ScriptedAI
                     player->KilledMonsterCredit(NPC_AGATHA_FENRIS);
                     me->SetCanFly(true);
                     me->SetDisableGravity(true);
+                    // The speed of a spline is fixed when it is launched: set the rate first (7.79 yd/s through the keep)
                     SetFlightSpeedRate(AgathaFleeSpeedRate);
                     me->GetMotionMaster()->Clear();
-                    me->GetMotionMaster()->MovePath(PATH_AGATHA_TO_FORSAKEN, false);
+                    me->GetMotionMaster()->MoveSmoothPath(POINT_AGATHA_FLEE_KEEP, AgathaFleeKeepPath, std::size(AgathaFleeKeepPath), false, true);
+                    break;
+                case EVENT_AGATHA_FLEE_OPEN_AIR:
+                    if (!_fleeing)
+                        break;
+                    // 15.88 yd/s over the lake
+                    SetFlightSpeedRate(AgathaFastFleeSpeedRate);
+                    me->GetMotionMaster()->Clear();
+                    me->GetMotionMaster()->MoveSmoothPath(POINT_AGATHA_FLEE_OPEN_AIR, AgathaFleeOpenAirPath, std::size(AgathaFleeOpenAirPath), false, true);
                     break;
                 case EVENT_AGATHA_ARRIVED:
                     if (player->GetVehicleBase() == me)
@@ -2485,6 +2528,7 @@ private:
         _events.CancelEvent(EVENT_AGATHA_CHECK_CAMERA);
         _events.CancelEvent(EVENT_AGATHA_RUN_TALK);
         _events.CancelEvent(EVENT_AGATHA_FLEE);
+        _events.CancelEvent(EVENT_AGATHA_FLEE_OPEN_AIR);
         me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_PC | UNIT_FLAG_IMMUNE_TO_NPC);
         me->SetReactState(REACT_ASSIST);
         FollowSummoner();

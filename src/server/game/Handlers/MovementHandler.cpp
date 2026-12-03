@@ -405,7 +405,9 @@ void WorldSession::HandleMovementOpcode(OpcodeClient opcode, MovementInfo& movem
     }
 
     // fall damage generation (ignore in flight case that can be triggered also at lags in moment teleportation to another map).
-    if (opcode == MSG_MOVE_FALL_LAND && plrMover && !plrMover->IsInFlight())
+    // a passenger on a creature vehicle seat takes no fall damage: the vehicle moves it (Endgame #484, the wyvern rider is carried on a spline while the client still sends FALL_LAND for the player)
+    if (opcode == MSG_MOVE_FALL_LAND && plrMover && !plrMover->IsInFlight() &&
+        !(plrMover->GetVehicle() && plrMover->GetVehicleBase() && plrMover->GetVehicleBase()->GetTypeId() == TYPEID_UNIT))
         plrMover->HandleFall(movementInfo);
 
     if (plrMover && ((movementInfo.flags & MOVEMENTFLAG_SWIMMING) != 0) != plrMover->IsInWater())

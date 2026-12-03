@@ -28,6 +28,9 @@
 #include "SmartScriptMgr.h"
 #include "GameObject.h"
 #include "CreatureTextMgr.h"
+#include "Transport.h"
+#include "TransportMgr.h"
+#include "SpellScript.h"
 
 enum Gilneas
 {
@@ -3060,23 +3063,42 @@ private:
 };
 
 // ============================================================================================================
-// #479 - 26706 "Endgame": Tobias signals, the player jumps on a hippogryph and destroys the Horde gunship.
-// Intended (Wowhead tooltip API quest=26706, 2026-10-04: "Jump on a Hippogryph when Tobias signals you and destroy
-// the Horde Gunship. Requirements: Gunship destroyed"; Wowpedia "Endgame (quest)": timed event, Tobias' waiting
-// and go lines, the hippogryph flies the player to the gunship). Wowhead MoP Classic quest page: "Requires level
-// 12" - the fork's MinLevel 12 is right and stays.
-// Source: MoP 5.4.8 behaviour (no open-source implementation exists):
-//   npc_hippogryph_endgame (43747) OnGossipHello: quest 26706 incomplete -> summon 43751 at the
-//   hippogryph and cast 46598 on it; npc_hippogryph (43751, escort AI) PassengerBoarded: eject
-//   non-quest players, SetCanFly, Start() over script_waypoint 43751 (6 points: Keel Harbor ->
-//   -1465.44 3254.44 190.39, above the gunship-deck spawns); WaypointReached 5 -> despawn. MoP 5.4.8 gives no credit
-//   (its quest_template Method 0 auto-completes).
-// #506 (owner decision 2026-10-09: follow Wowpedia "Endgame (quest)" Notes, i.e. the ShatterCore static-deck
-// sequence): the hippogryph now drops the rider on the top deck of a static gunship (GO 800100, SQL 2026_10_09_14)
-// instead of crediting the fly-over. Lorna 43566 runs the boarding (npc_lorna_crowley_endgame), killing Korm
-// Bonegrind gives the credit through 81779 (summon + ride the wyvern 43713, KILL_CREDIT 43729), and the wyvern
-// (npc_wyvern_endgame) flies the rider back to Keel Harbor. Port source: the ShatterCore project
-// b2d634ad6c src/server/scripts/EasternKingdoms/Gilneas/gilneas_chapter_4.cpp, cited per block below.
+// #484 - 26706 "Endgame": the hippogryph flight to the Orc Gunship, the boarding of its decks and the escape on the
+// wyverns, built on the moving transport 203428 (taxi path 2338) instead of the static stand-in ship of #506 (gameobject
+// 800100, which crashed the 5.4.8 client; removed by 2026_11_04_99).
+//
+// Sources:
+//  * 5.4.8 client data: TaxiPathNode path 2338 = node 2 is a 180 s stop off the Headlands (-1465.76 3251.48 93.84, arrival
+//    event 25670, departure event 25664), nodes 3-7 run to the Greymane Wall (node 6 -871 1866 158, node 7 -875 1666 101),
+//    node 8/9 are 5 s + 1 s stops at the wall (-874 1550 33, -878 1529 33), then the ship teleports back to node 0; period
+//    316 s. Spells: 81877 "Summon Hippogryph" (SUMMON 43751, SummonProperties 1201 = vehicle, the caster rides it),
+//    81779 "Summon Wyvern" (KILL_CREDIT 43729 + SUMMON 43713, SummonProperties 3038 = vehicle), 81780 "Force Cast Summon
+//    Wyvern" (FORCE_CAST 81779 on the units within 200 yd). All three have an infinite duration (SpellMisc duration 21).
+//  * ref_cpp (Cataclysm Preservation, sniff-based): npc_spellclick_spells 43747 -> 81877 (no gossip), and the whole crew
+//    as passengers of transport map 749 (Lorna 43566 at 6.84 0.08 84.80 on the top deck, Korm Bonegrind 43567 at
+//    -34.26 -12.94 11.59 in the furnace room, the rope vehicles 43793 under the ropes 204428, the wyverns 43791 roosting
+//    on the lower deck). The static map-654 copies of that crew (re-based to the stop position) are gone with
+//    2026_11_05_40.
+//  * Warcraft Wiki "Endgame (quest)" Notes: a timed event every few minutes, Tobias' waiting lines and "Hop on a
+//    hippogryph, now's our chance!" / "Time to go!", the hippogryph drops the player on top of the airship among grunts,
+//    "Attack!" ... "The rest of you, follow me downstairs!", "The gunship starts moving as Lorna leads the party down to
+//    the engineering room", the explosives go off as it reaches the Greymane Wall, the party escapes on wyverns roosting
+//    on the lower deck back to Keel Harbor. "Korm Bonegrind" Notes: "If he does not spawn, the event will eventually go
+//    on" (the escape is on the ship's clock, not on his death).
+//  * Beat offsets of the boarding: ShatterCore b2d634ad6c gilneas_chapter_4.cpp (npc_gilneas_endgame_controller, measured
+//    from the player's landing), re-anchored to the ship's own clock. The 2014 videos put the landing ~53 s after Tobias'
+//    signal and the wyverns ~242 s after the landing; with the signal at the ship's arrival that is node 7, where the
+//    wyverns launch here.
+//
+// Flow: the ship arrives at the Headlands stop (ship clock 0 s) -> Tobias signals while the stop has at least 90 s left
+// -> spellclick on a hippogryph 43747 casts 81877 -> the rider is flown over the parked ship and dropped on its top deck
+// (transport offsets, so the drop is right wherever the ship is) -> Lorna's beats run on the ship clock: Attack! on the
+// landing, rafters 117 s, rappel 133 s, descend 147 s, hands up 169 s, Dabu? 173 s, downstairs 180 s (= departure),
+// furnace 225 s (Korm released), big orc 237 s -> node 6: "It's about to blow, jump on the Wyverns!" -> node 7: every
+// 26706 player aboard leaves the ship and casts 81779 (credit + wyvern), the wyvern flies back to Keel Harbor -> node 0:
+// the crew is reset for the next round. Not reproduced (no source): the explosion visuals at the wall, the rope-vehicle
+// ride (81425/81422, the rope click teleports to the rope's foot instead), and who casts 81780 on retail (the script
+// casts 81779 per rider itself).
 // ============================================================================================================
 namespace GilneasEndgame
 {
@@ -3086,6 +3108,16 @@ namespace GilneasEndgame
         NPC_ENDGAME_HIPPOGRYPH_FLIGHT   = 43751,
         NPC_TOBIAS_MISTMANTLE_ENDGAME   = 43749,
         NPC_FINALE_CREDIT               = 43729,
+        NPC_WYVERN_ESCAPE               = 43713,
+        NPC_LORNA_CROWLEY_SHIP          = 43566,
+        NPC_KORM_BONEGRIND              = 43567,
+        NPC_GUNSHIP_GRUNT               = 42141,
+        NPC_WORGEN_WARRIOR_SHIP         = 43651,
+        NPC_GILNEAN_SHARPSHOOTER        = 43703,
+        NPC_GUNSHIP_NAVIGATOR           = 43767,
+        GO_ORC_GUNSHIP                  = 203428,
+
+        SPELL_SUMMON_WYVERN_RIDE        = 81779,   // DBC: KILL_CREDIT 43729 + summon 43713 (SummonProperties 3038, vehicle)
 
         SAY_TOBIAS_WAIT                 = 0,       // random waiting line
         SAY_TOBIAS_GO                   = 1,       // "Hop on a hippogryph, now's our chance!"
@@ -3095,14 +3127,7 @@ namespace GilneasEndgame
 
         POINT_OVER_GUNSHIP              = 1,
         POINT_HIPPOGRYPH_DEPART         = 2,
-
-        // #506 boarding (ShatterCore gilneas_chapter_4.cpp:1474-1497)
-        NPC_KORM_BONEGRIND              = 43567,
-        NPC_GUNSHIP_GRUNT               = 42141,
-        NPC_WORGEN_WARRIOR_SHIP         = 43651,
-        NPC_GILNEAN_SHARPSHOOTER        = 43703,
-        NPC_GUNSHIP_NAVIGATOR           = 43767,
-        SPELL_SUMMON_WYVERN_RIDE        = 81779,   // DBC: summon 43713 (SummonProperties 3038, vehicle) + KILL_CREDIT 43729
+        POINT_WYVERN_ESCAPE             = 2,
 
         SAY_LORNA_RAFTERS               = 0,       // "Secure the rafters!"
         SAY_LORNA_RAPPEL                = 1,       // "I want two sharpshooters to stay behind..."
@@ -3111,14 +3136,96 @@ namespace GilneasEndgame
         SAY_LORNA_FURNACE               = 4,       // "We've got the explosives in the furnace room..."
         SAY_LORNA_BIG_ORC               = 5,       // "That's... one big orc."
         SAY_LORNA_WYVERNS               = 6,       // "It's about to blow, jump on the Wyverns!"
-        SAY_LORNA_ATTACK                = 7,       // "Attack!" (SQL 2026_10_09_14)
-        SAY_NAVIGATOR_DABU              = 0,       // "Dabu?" (Orcish, SQL 2026_10_09_14)
+        SAY_LORNA_ATTACK                = 7,       // "Attack!"
+        SAY_NAVIGATOR_DABU              = 0,       // "Dabu?" (Orcish)
 
-        POINT_WYVERN_LOOP               = 1,
-        POINT_WYVERN_ESCAPE             = 2,
+        ACTION_SHIP_ARM                 = 1,       // a 26706 player boarded the ship
+        ACTION_SHIP_WYVERN_YELL         = 2,       // node 6: "It's about to blow"
+        ACTION_SHIP_RESET               = 3,       // node 0 / node 2: new round
+
+        // taxi path 2338 node indices
+        NODE_START                      = 0,
+        NODE_HEADLANDS_STOP             = 2,
+        NODE_WALL_APPROACH              = 6,
+        NODE_WALL_LAUNCH                = 7,
+
+        // Tobias opens the window while the stop has this much left: ~57 s of flight (1200 yd at speed 3.0), 2.5 s of
+        // boarding, and the landing before the "downstairs" beat at 180 s.
+        WINDOW_MIN_REMAINING_MS         = 90000,
     };
 
-    // script_waypoint 43751; element 0 is replaced by the current position (MoveSplineInit::Launch).
+    // Transport GUIDs of the gunship, filled by transport_gilneas_orc_gunship::OnCreate (world start, one per map).
+    std::vector<ObjectGuid>& Gunships()
+    {
+        static std::vector<ObjectGuid> gunships;
+        return gunships;
+    }
+
+    Transport* FindGunship(Map* map)
+    {
+        if (!map)
+            return nullptr;
+        for (ObjectGuid const& guid : Gunships())
+            if (Transport* ship = map->GetTransport(guid))
+                if (ship->GetEntry() == GO_ORC_GUNSHIP)
+                    return ship;
+        return nullptr;
+    }
+
+    // The ship's clock: ms into its period, and the Headlands stop (node 2).
+    struct ShipClock
+    {
+        bool valid = false;
+        uint32 period = 0;
+        uint32 timer = 0;          // ms into the period
+        uint32 stopArrive = 0;     // node 2 arrival (ms into the period)
+        uint32 stopDepart = 0;     // node 2 departure
+        bool parked = false;       // at the Headlands stop
+        uint32 remaining = 0;      // ms until the departure while parked
+        uint32 sinceArrival = 0;   // ms since the arrival at the Headlands stop (wraps with the period)
+    };
+
+    ShipClock GetShipClock(Transport const* ship)
+    {
+        ShipClock clock;
+        if (!ship)
+            return clock;
+        clock.period = ship->GetTransportPeriod();
+        if (!clock.period)
+            return clock;
+        for (KeyFrame const& frame : ship->GetKeyFrames())
+        {
+            if (frame.Node->NodeIndex == NODE_HEADLANDS_STOP)
+            {
+                clock.stopArrive = frame.ArriveTime;
+                clock.stopDepart = frame.DepartureTime;
+                clock.valid = true;
+                break;
+            }
+        }
+        if (!clock.valid)
+            return clock;
+        clock.timer = ship->GetTimer() % clock.period;
+        clock.parked = clock.timer >= clock.stopArrive && clock.timer < clock.stopDepart;
+        clock.remaining = clock.parked ? clock.stopDepart - clock.timer : 0;
+        clock.sinceArrival = (clock.timer + clock.period - clock.stopArrive) % clock.period;
+        return clock;
+    }
+
+    // Teleports a passenger to transport offsets. World coordinates on the ship are only valid for an instant, the
+    // offsets are not; SendTeleportPacket stores the new offset for the passenger.
+    void TeleportOnShip(Unit* unit, Position const& offset)
+    {
+        TransportBase* ship = unit->GetDirectTransport();
+        if (!ship)
+            return;
+        float x = offset.GetPositionX(), y = offset.GetPositionY(), z = offset.GetPositionZ(), o = offset.GetOrientation();
+        ship->CalculatePassengerPosition(x, y, z, &o);
+        unit->NearTeleportTo(x, y, z, o);
+    }
+
+    // Keel Harbor -> over the parked ship (script_waypoint 43751 of the MoP data; element 0 is replaced by the current
+    // position, MoveSplineInit::Launch). The last point is 12 yd above the top deck of the ship at its stop.
     Position const OutboundPath[] =
     {
         { -1306.0f,  2133.04f,  13.08f  },
@@ -3129,9 +3236,10 @@ namespace GilneasEndgame
         { -1465.44f, 3254.44f, 190.387f },
     };
 
-    // ShatterCore gilneas_chapter_4.cpp:1529-1534: drop point over the top deck (~13 yd fall onto z 178.6) and the
-    // hippogryph's departure.
-    Position const HippogryphEjectPos = { -1465.15f, 3256.89f, 191.68f, 2.3074f };
+    // Drop point on the top deck as a transport offset (between Lorna 6.84 0.08 84.80 and the ropes at x 8, deck z 84.8),
+    // and the same spot in world coordinates at the stop as the fallback when the ship can not be found.
+    Position const HippogryphDropOffset = { 3.0f, -1.5f, 85.8f, 0.0f };
+    Position const HippogryphDropFallback = { -1467.1f, 3253.6f, 179.7f, 2.14f };
     Position const HippogryphDepartPath[] =
     {
         { -1465.44f, 3254.44f, 190.387f },
@@ -3139,36 +3247,146 @@ namespace GilneasEndgame
         { -1566.10f, 3316.15f, 105.88f },
     };
 
-    // ShatterCore gilneas_chapter_4.cpp:1536-1551: wyvern loop around the static ship, then the escape to Keel Harbor.
-    // Element 0 of each path is replaced by the current position (MoveSplineInit::Launch), as for OutboundPath.
-    Position const WyvernLoopPath[] =
+    // Rope feet on the rafters level: the 43793 "Gilneas Vehicle Rope" sniff positions of transport map 749 under the
+    // top-deck ropes (ref_cpp guids 258718, 258720, 258704, 258723).
+    Position const RopeFootOffset[] =
     {
-        { -1508.77f, 3168.55f, 113.94f },
-        { -1508.77f, 3168.55f, 113.94f },
-        { -1528.32f, 3156.63f, 122.52f },
-        { -1544.67f, 3169.84f, 123.02f },
-        { -1586.64f, 3222.29f, 141.24f },
+        {  8.26f, -12.91f, 34.65f, 0.0f },
+        {  8.12f, -18.52f, 34.86f, 0.0f },
+        {  8.88f,  15.28f, 34.74f, 0.0f },
+        { 10.61f,  16.86f, 34.83f, 0.0f },
     };
+
+    // Lorna's stations after the rappel: next to the Navigator (53.52 -2.71 30.18) for "Hands up", and the furnace room
+    // entrance by Korm (-34.26 -12.94 11.59) for "follow me downstairs".
+    Position const LornaRaftersOffset = {  9.0f, -14.5f, 34.7f, 0.0f };
+    Position const LornaBridgeOffset  = { 49.5f, -1.5f, 30.2f, 0.0f };
+    Position const LornaFurnaceOffset = { -29.0f, -11.0f, 11.6f, 3.0f };
+
+    // Wyvern escape from the wall back to Keel Harbor: the ship's own corridor in reverse (nodes 6 and 5 of path 2338),
+    // then over the Headlands down to the harbour. Element 0 is replaced by the current position.
     Position const WyvernEscapePath[] =
     {
-        { -1586.64f, 3222.29f, 141.24f },
-        { -1315.28f, 2030.00f,  63.73f },
+        {  -874.78f, 1665.60f, 101.12f },
+        {  -871.04f, 1866.49f, 157.93f },
+        {  -944.05f, 2188.95f, 140.0f  },
+        { -1150.0f,  2170.0f,  140.0f  },
+        { -1300.0f,  2060.0f,   70.0f  },
         { -1336.09f, 2097.85f,  14.60f },
         { -1336.09f, 2097.85f,   5.63f },
     };
     Position const WyvernEjectPos = { -1336.10f, 2097.88f, 13.87f, 1.8684f };
 
-    // ShatterCore gilneas_chapter_4.cpp:1554-1560: rope-bottom marks on the mid ("rafters") level.
-    Position const SquadMidLevelPos[] =
+    // Deck bands as transport offsets (z): top deck 84-91, rafters 30-38, lower decks below.
+    float const DECK_TOP_MIN = 80.0f, DECK_TOP_MAX = 95.0f;
+    float const DECK_RAFTERS_MIN = 28.0f, DECK_RAFTERS_MAX = 40.0f;
+
+    bool IsQuestRider(Player const* player)
     {
-        { -1454.60f, 3268.34f, 128.70f, 2.14f },
-        { -1459.38f, 3265.42f, 128.49f, 2.14f },
-        { -1483.42f, 3250.66f, 128.58f, 2.14f },
-        { -1485.68f, 3251.26f, 128.67f, 2.14f },
-    };
+        return player->IsAlive() && player->GetQuestStatus(QUEST_ENDGAME) == QUEST_STATUS_INCOMPLETE;
+    }
+
+    Creature* FindShipLorna(Transport* ship)
+    {
+        for (WorldObject* crew : ship->GetStaticPassengers())
+            if (Creature* creature = crew->ToCreature())
+                if (creature->GetEntry() == NPC_LORNA_CROWLEY_SHIP && creature->IsAlive())
+                    return creature;
+        return nullptr;
+    }
+
+    // A wyvern rider must never be a passenger of the ship: the ship teleports back to node 0 a few seconds after node 7
+    // (TeleportTransport) and would take every listed player with it, which drops the rider out of the wyvern and 100+
+    // yd down (to-do 484). The client may still report the ship in its movement data right after the jump, and
+    // HandleMovementOpcodes boards a mover that is on no transport, so this is repeated while the ride starts.
+    void DetachFromShip(Unit* unit, char const* where)
+    {
+        if (Transport* ship = unit->GetTransport())
+        {
+            TC_LOG_ERROR("scripts", "[#484] Endgame: {} was still a passenger of transport {} ({}), detached", unit->GetName(), ship->GetEntry(), where);
+            ship->RemovePassenger(unit);
+        }
+    }
+
+    // Node 7: every 26706 player aboard leaves the ship and casts 81779 (credit + wyvern ride). The rider must be off the
+    // transport before the cast: the wyvern is summoned in world space and flies away, and a rider still listed as a
+    // passenger would be dragged along (or teleported) with the ship.
+    void LaunchWyverns(Transport* ship)
+    {
+        std::vector<Player*> riders;
+        for (WorldObject* passenger : ship->GetPassengers())
+            if (Player* player = passenger->ToPlayer())
+                if (IsQuestRider(player) && !player->GetVehicle())
+                    riders.push_back(player);
+
+        for (Player* player : riders)
+        {
+            TC_LOG_ERROR("scripts", "[#484] Endgame: node 7, launching rider {} at {} {} {}", player->GetName(), player->GetPositionX(), player->GetPositionY(), player->GetPositionZ());
+            ship->RemovePassenger(player);
+            player->CastSpell(player, SPELL_SUMMON_WYVERN_RIDE, true);
+            DetachFromShip(player, "after the 81779 cast");
+        }
+    }
 }
 
-// Tobias Mistmantle 43749 at Keel Harbor: waits ~60 s (waiting lines), signals, keeps the window open ~60 s.
+// Orc Gunship 203428 (transport script): the ship's clock drives the event.
+class transport_gilneas_orc_gunship : public TransportScript
+{
+public:
+    transport_gilneas_orc_gunship() : TransportScript("transport_gilneas_orc_gunship") { }
+
+    void OnCreate(Transport* transport) override
+    {
+        GilneasEndgame::Gunships().push_back(transport->GetGUID());
+    }
+
+    void OnAddPassenger(Transport* transport, Player* player) override
+    {
+        using namespace GilneasEndgame;
+
+        // a wyvern rider boarded again by the client's transport data: off at once
+        if (Unit* base = player->GetVehicleBase())
+            if (base->GetEntry() == NPC_WYVERN_ESCAPE)
+            {
+                DetachFromShip(player, "OnAddPassenger");
+                return;
+            }
+
+        if (!IsQuestRider(player))
+            return;
+        if (Creature* lorna = FindShipLorna(transport))
+            if (lorna->IsAIEnabled)
+                lorna->AI()->DoAction(ACTION_SHIP_ARM);
+    }
+
+    void OnRelocate(Transport* transport, uint32 waypointId, uint32 /*mapId*/, float /*x*/, float /*y*/, float /*z*/) override
+    {
+        using namespace GilneasEndgame;
+
+        switch (waypointId)
+        {
+            case NODE_START:
+            case NODE_HEADLANDS_STOP:
+                if (Creature* lorna = FindShipLorna(transport))
+                    if (lorna->IsAIEnabled)
+                        lorna->AI()->DoAction(ACTION_SHIP_RESET);
+                break;
+            case NODE_WALL_APPROACH:
+                if (Creature* lorna = FindShipLorna(transport))
+                    if (lorna->IsAIEnabled)
+                        lorna->AI()->DoAction(ACTION_SHIP_WYVERN_YELL);
+                break;
+            case NODE_WALL_LAUNCH:
+                LaunchWyverns(transport);
+                break;
+            default:
+                break;
+        }
+    }
+};
+
+// Tobias Mistmantle 43749 at Keel Harbor: waiting lines while the ship is away, the signal while the Headlands stop has
+// enough time left for the flight (the window closes 90 s before the departure).
 struct npc_tobias_mistmantle_endgame : public ScriptedAI
 {
     npc_tobias_mistmantle_endgame(Creature* creature) : ScriptedAI(creature) { }
@@ -3176,37 +3394,53 @@ struct npc_tobias_mistmantle_endgame : public ScriptedAI
     void Reset() override
     {
         _signal = false;
+        _waitTimer = 0;
         _scheduler.CancelAll();
-        ScheduleWait();
-    }
-
-    void ScheduleWait()
-    {
-        using namespace GilneasEndgame;
-
-        _scheduler.Schedule(20s, [this](TaskContext context)
+        _scheduler.Schedule(1s, [this](TaskContext context)
         {
-            if (AnyQuestPlayerNear())
-                Talk(SAY_TOBIAS_WAIT);
-            if (context.GetRepeatCounter() < 2)
-                context.Repeat(20s);
-            else
-                _scheduler.Schedule(1s, [this](TaskContext /*signal*/) { Signal(); });
+            Poll();
+            context.Repeat(1s);
         });
     }
 
-    void Signal()
+    void Poll()
     {
         using namespace GilneasEndgame;
 
-        _signal = true;
-        Talk(SAY_TOBIAS_GO);
-        _scheduler.Schedule(5s, [this](TaskContext /*context*/) { Talk(SAY_TOBIAS_GO_2); });
-        _scheduler.Schedule(60s, [this](TaskContext /*context*/)
+        bool open = false;
+        if (Transport* ship = FindGunship(me->GetMap()))
+        {
+            ShipClock clock = GetShipClock(ship);
+            open = clock.parked && clock.remaining >= WINDOW_MIN_REMAINING_MS;
+        }
+        else if (!_missingLogged)
+        {
+            _missingLogged = true;
+            TC_LOG_ERROR("scripts", "[#484] Endgame: Tobias Mistmantle finds no Orc Gunship transport 203428 on map {}", me->GetMapId());
+        }
+
+        if (open && !_signal)
+        {
+            _signal = true;
+            _waitTimer = 0;
+            Talk(SAY_TOBIAS_GO);
+            _scheduler.Schedule(5s, [this](TaskContext /*context*/) { Talk(SAY_TOBIAS_GO_2); });
+            return;
+        }
+        if (!open && _signal)
         {
             _signal = false;
-            ScheduleWait();
-        });
+            _waitTimer = 0;
+        }
+
+        // every 20 s with a 26706 player around: a waiting line while the ship is away, "Time to go!" while it waits
+        _waitTimer += 1000;
+        if (_waitTimer >= 20000)
+        {
+            _waitTimer = 0;
+            if (AnyQuestPlayerNear())
+                Talk(_signal ? SAY_TOBIAS_GO_2 : SAY_TOBIAS_WAIT);
+        }
     }
 
     bool AnyQuestPlayerNear() const
@@ -3232,41 +3466,45 @@ struct npc_tobias_mistmantle_endgame : public ScriptedAI
 private:
     TaskScheduler _scheduler;
     bool _signal = false;
+    bool _missingLogged = false;
+    uint32 _waitTimer = 0;
 };
 
-// Hippogryph 43747 (gossip): npc_hippogryph_endgame.
-class npc_hippogryph_endgame : public CreatureScript
+// 81877 "Summon Hippogryph" (spellclick on a hippogryph 43747; the quest condition is in `conditions`): only once Tobias
+// has given the signal, otherwise he tells the player to wait.
+class spell_gilneas_summon_hippogryph : public SpellScript
 {
-public:
-    npc_hippogryph_endgame() : CreatureScript("npc_hippogryph_endgame") { }
+    PrepareSpellScript(spell_gilneas_summon_hippogryph);
 
-    bool OnGossipHello(Player* player, Creature* creature) override
+    SpellCastResult CheckRequirement()
     {
         using namespace GilneasEndgame;
 
-        player->PlayerTalkClass->ClearMenus();
-        player->CLOSE_GOSSIP_MENU();
-
+        Player* player = GetCaster()->ToPlayer();
+        if (!player)
+            return SPELL_FAILED_DONT_REPORT;
         if (player->GetQuestStatus(QUEST_ENDGAME) != QUEST_STATUS_INCOMPLETE || player->GetVehicle())
-            return true;
+            return SPELL_FAILED_DONT_REPORT;
 
-        if (Creature* tobias = creature->FindNearestCreature(NPC_TOBIAS_MISTMANTLE_ENDGAME, 60.0f))
+        if (Creature* tobias = player->FindNearestCreature(NPC_TOBIAS_MISTMANTLE_ENDGAME, 60.0f))
         {
             if (tobias->IsAIEnabled && !tobias->AI()->GetData(DATA_TOBIAS_SIGNAL))
             {
                 tobias->AI()->Talk(SAY_TOBIAS_WAIT, player);
-                return true;
+                return SPELL_FAILED_DONT_REPORT;
             }
         }
+        return SPELL_CAST_OK;
+    }
 
-        if (TempSummon* flight = player->SummonCreature(NPC_ENDGAME_HIPPOGRYPH_FLIGHT, creature->GetPositionX(), creature->GetPositionY(), creature->GetPositionZ(), creature->GetOrientation(), TEMPSUMMON_MANUAL_DESPAWN))
-            player->EnterVehicle(flight);
-
-        return true;
+    void Register() override
+    {
+        OnCheckCast += SpellCheckCastFn(spell_gilneas_summon_hippogryph::CheckRequirement);
     }
 };
 
-// Hippogryph 43751 (vehicle 641): npc_hippogryph; since #506 it drops the rider on the gunship deck.
+// Hippogryph 43751 (vehicle 641, summoned by 81877 with the clicker as rider): the flight to the ship and the drop on its
+// top deck.
 struct npc_hippogryph : public ScriptedAI
 {
     npc_hippogryph(Creature* creature) : ScriptedAI(creature) { }
@@ -3309,13 +3547,14 @@ struct npc_hippogryph : public ScriptedAI
         }
 
         _riderGuid = who->GetGUID();
+        // the script despawns the flight itself (81877 has an infinite duration; keep it that way)
+        if (TempSummon* summon = me->ToTempSummon())
+            summon->SetTempSummonType(TEMPSUMMON_MANUAL_DESPAWN);
 
-        // l1-D fix: PassengerBoarded runs inside Player::EnterVehicle, in the same tick as SummonCreature(43751) in
-        // npc_hippogryph_endgame. SMSG_CLIENT_CONTROL_UPDATE / SMSG_MOVE_SET_CAN_FLY / forced speed packets go out
-        // directly, the CREATE_OBJECT of the new hippogryph only with the batched update at the end of the tick, so
-        // the 5.4.8 client gets a control update for a GUID it does not have yet (null object, write at +0x10).
-        // Therefore: wait until the client has the vehicle, then switch to server control, fly mode and speed
-        // (as the Forsaken Bat does: flight state in InitializeAI, no early control change), then launch the spline.
+        // l1-D: PassengerBoarded runs inside Player::EnterVehicle, in the same tick as the summon. The control, fly and
+        // forced speed packets would go out before the CREATE_OBJECT of the new hippogryph (batched at the end of the
+        // tick), so wait until the client has the vehicle, then switch to server control, fly mode and speed (as the
+        // Forsaken Bat does), then launch the spline.
         _scheduler.Schedule(1000ms, [this](TaskContext /*context*/)
         {
             Player* rider = ObjectAccessor::GetPlayer(*me, _riderGuid);
@@ -3343,20 +3582,33 @@ struct npc_hippogryph : public ScriptedAI
         if (type != EFFECT_MOTION_TYPE)
             return;
 
-        // #506: drop the rider on the gunship deck and leave (ShatterCore gilneas_chapter_4.cpp:1601-1615). The credit
-        // now comes from Korm Bonegrind's death (npc_lorna_crowley_endgame).
         if (pointId == POINT_OVER_GUNSHIP && !_landed)
         {
             _landed = true;
-            // Eject and fly off outside this movement generator's finalize, as the #479 landing did.
+            // Eject and fly off outside this movement generator's finalize. The rider lands 1 yd above the top deck of
+            // the ship where it is now (transport offsets), and the client attaches him to the transport on landing.
             _scheduler.Schedule(500ms, [this](TaskContext /*context*/)
             {
                 Player* rider = ObjectAccessor::GetPlayer(*me, _riderGuid);
                 if (Vehicle* kit = me->GetVehicleKit())
                     kit->RemoveAllPassengers();
-                if (rider)
-                    rider->NearTeleportTo(GilneasEndgame::HippogryphEjectPos.GetPositionX(), GilneasEndgame::HippogryphEjectPos.GetPositionY(),
-                        GilneasEndgame::HippogryphEjectPos.GetPositionZ(), GilneasEndgame::HippogryphEjectPos.GetOrientation());
+                if (!rider)
+                    return;
+
+                Position drop = GilneasEndgame::HippogryphDropFallback;
+                if (Transport* ship = GilneasEndgame::FindGunship(me->GetMap()))
+                {
+                    float x = GilneasEndgame::HippogryphDropOffset.GetPositionX();
+                    float y = GilneasEndgame::HippogryphDropOffset.GetPositionY();
+                    float z = GilneasEndgame::HippogryphDropOffset.GetPositionZ();
+                    float o = GilneasEndgame::HippogryphDropOffset.GetOrientation();
+                    ship->CalculatePassengerPosition(x, y, z, &o);
+                    drop.Relocate(x, y, z, o);
+                }
+                else
+                    TC_LOG_ERROR("scripts", "[#484] Endgame: hippogryph finds no Orc Gunship transport on map {}, dropping the rider at the stop position", me->GetMapId());
+
+                rider->NearTeleportTo(drop.GetPositionX(), drop.GetPositionY(), drop.GetPositionZ(), drop.GetOrientation());
             });
             _scheduler.Schedule(1500ms, [this](TaskContext /*context*/)
             {
@@ -3380,207 +3632,205 @@ private:
     bool _landed = false;
 };
 
-// #506 - Lorna Crowley 43566 on the static gunship deck: the boarding timeline. Port of ShatterCore
-// npc_gilneas_endgame_controller (gilneas_chapter_4.cpp:1645-1921); offsets from arming (= a 26706 player on the
-// deck), Korm Bonegrind 43567 is released at the furnace beat, his death or the explosion 45 s later (#1029) launches
-// the wyverns (81779 = credit + ride), the event re-arms 123 s later. Differences: Lorna herself stays out of the
-// fight (her template is IMMUNE_TO_NPC here and the timeline lives in her AI, so she must not die); the Navigator answers "Dabu?" after
-// "Hands up, greenskins!" (Wowpedia "Endgame (quest)" Notes, MediaWiki API 2026-10-09; not in ShatterCore).
+// Lorna Crowley 43566, passenger of the gunship (transport map 749): the boarding on the ship's clock. The beats are ms
+// since the arrival at the Headlands stop; they run once a 26706 player is aboard (the deck fight on the landing), beats
+// already in the past at that moment are skipped, and the round is reset when the ship is back at node 0.
 struct npc_lorna_crowley_endgame : public ScriptedAI
 {
-    enum
+    enum Beat
     {
-        EVENT_ENDGAME_ATTACK = 1,
-        EVENT_ENDGAME_RAFTERS,
-        EVENT_ENDGAME_RAPPEL,
-        EVENT_ENDGAME_DESCEND,
-        EVENT_ENDGAME_HANDS_UP,
-        EVENT_ENDGAME_DABU,
-        EVENT_ENDGAME_DOWNSTAIRS,
-        EVENT_ENDGAME_FURNACE,
-        EVENT_ENDGAME_BIG_ORC,
-        EVENT_ENDGAME_KORM_POLL,
-        EVENT_ENDGAME_EXPLOSION,
-        EVENT_ENDGAME_WYVERN_YELL,
-        EVENT_ENDGAME_LAUNCH,
-        EVENT_ENDGAME_RESET,
+        BEAT_RAFTERS = 0,
+        BEAT_RAPPEL,
+        BEAT_DESCEND,
+        BEAT_HANDS_UP,
+        BEAT_DABU,
+        BEAT_DOWNSTAIRS,
+        BEAT_FURNACE,
+        BEAT_BIG_ORC,
+        BEAT_COUNT
     };
+
+    static constexpr uint32 BeatTime[BEAT_COUNT] = { 117000, 133000, 147000, 169000, 173000, 180000, 225000, 237000 };
 
     npc_lorna_crowley_endgame(Creature* creature) : ScriptedAI(creature) { }
 
     void Reset() override
     {
-        // An evade must not restart a running boarding.
-        if (_running)
+        // an evade must not restart a running boarding
+        if (_armed)
             return;
-        _events.Reset();
-        _armTimer = 2000;
-        _kormGuid.Clear();
-        _abandonedPolls = 0;
+        _scheduler.CancelAll();
+        ClearRound();
     }
 
     void AttackStart(Unit* /*who*/) override { }
     void MoveInLineOfSight(Unit* /*who*/) override { }
 
-    // ShatterCore gilneas_chapter_4.cpp:1667-1757 (UpdateAI).
+    void DoAction(int32 action) override
+    {
+        using namespace GilneasEndgame;
+
+        switch (action)
+        {
+            case ACTION_SHIP_ARM:
+                Arm();
+                break;
+            case ACTION_SHIP_WYVERN_YELL:
+                if (_armed)
+                    Talk(SAY_LORNA_WYVERNS);
+                break;
+            case ACTION_SHIP_RESET:
+                ResetRound();
+                break;
+            default:
+                break;
+        }
+    }
+
     void UpdateAI(uint32 diff) override
     {
         using namespace GilneasEndgame;
 
-        if (_armTimer <= diff)
+        _scheduler.Update(diff);
+
+        if (_pollTimer <= diff)
         {
-            _armTimer = 2000;
-            if (!_running)
-            {
-                if (HasEligiblePlayerNearby(40.0f))
-                    Arm();
-                else if (HasEligiblePlayerAtFurnace())
-                    ArmAtFurnace();
-            }
+            _pollTimer = 1000;
+            Transport* ship = me->GetTransport();
+            if (!ship)
+                return;
+
+            ShipClock clock = GetShipClock(ship);
+            if (!clock.valid)
+                return;
+
+            // fallback arming for a player who is aboard without the transport hook (relog on the ship)
+            if (!_armed && (HasQuestPlayerNear(me, 40.0f) || HasQuestPlayerAtFurnace()))
+                Arm();
+
+            if (!_armed)
+                return;
+
+            // the clock wrapped (teleport back to node 0) without the transport hook: new round
+            if (clock.sinceArrival < _lastSince)
+                ResetRound();
+            _lastSince = clock.sinceArrival;
+
+            if (_armed)
+                for (uint8 beat = 0; beat < BEAT_COUNT; ++beat)
+                    if (!_fired[beat] && clock.sinceArrival >= BeatTime[beat])
+                    {
+                        _fired[beat] = true;
+                        RunBeat(Beat(beat));
+                    }
+
+            // Korm went idle after killing or losing his player (#1024): send him at the nearest 26706 player again
+            if (_fired[BEAT_FURNACE])
+                if (Creature* korm = ObjectAccessor::GetCreature(*me, _kormGuid))
+                    if (korm->IsAlive() && !korm->IsInCombat() && !korm->IsInEvadeMode())
+                    {
+                        korm->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_PC);
+                        korm->SetReactState(REACT_AGGRESSIVE);
+                        if (Player* target = korm->SelectNearestPlayer(40.0f))
+                            if (IsQuestRider(target) && korm->IsAIEnabled)
+                                korm->AI()->AttackStart(target);
+                    }
         }
         else
-            _armTimer -= diff;
-
-        _events.Update(diff);
-
-        while (uint32 eventId = _events.ExecuteEvent())
-        {
-            switch (eventId)
-            {
-                case EVENT_ENDGAME_ATTACK:
-                    Talk(SAY_LORNA_ATTACK);
-                    EngageDeckWave(178.0f, 190.0f);
-                    break;
-                case EVENT_ENDGAME_RAFTERS:
-                    Talk(SAY_LORNA_RAFTERS);
-                    break;
-                case EVENT_ENDGAME_RAPPEL:
-                    Talk(SAY_LORNA_RAPPEL);
-                    break;
-                case EVENT_ENDGAME_DESCEND:
-                    SquadDescend();
-                    break;
-                case EVENT_ENDGAME_HANDS_UP:
-                    Talk(SAY_LORNA_HANDS_UP);
-                    break;
-                case EVENT_ENDGAME_DABU:
-                    if (Creature* navigator = me->FindNearestCreature(NPC_GUNSHIP_NAVIGATOR, 100.0f))
-                        SayToBoarders(navigator, SAY_NAVIGATOR_DABU);
-                    break;
-                case EVENT_ENDGAME_DOWNSTAIRS:
-                    Talk(SAY_LORNA_DOWNSTAIRS);
-                    break;
-                case EVENT_ENDGAME_FURNACE:
-                    SayToBoarders(me, SAY_LORNA_FURNACE);
-                    ActivateKorm();
-                    _events.ScheduleEvent(EVENT_ENDGAME_KORM_POLL, 2s);
-                    _events.ScheduleEvent(EVENT_ENDGAME_EXPLOSION, 45s);
-                    break;
-                case EVENT_ENDGAME_BIG_ORC:
-                    SayToBoarders(me, SAY_LORNA_BIG_ORC);
-                    break;
-                case EVENT_ENDGAME_KORM_POLL:
-                    if (IsKormDead())
-                        BeginEscape();
-                    else
-                    {
-                        if (Creature* korm = ObjectAccessor::GetCreature(*me, _kormGuid))
-                        {
-                            if (++_kormPolls % 10 == 0)
-                                LogKorm(korm, "alive");
-                            // #1024: after Korm kills the player (or evades) he went home idle and never engaged again, while
-                            // the timeline kept waiting for his death. Release him again and send him at the nearest player
-                            // on 26706 within 60 yd, as at the furnace beat.
-                            if (korm->IsAlive() && !korm->IsInCombat() && !korm->IsInEvadeMode())
-                            {
-                                korm->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_PC);
-                                korm->SetReactState(REACT_AGGRESSIVE);
-                                if (Player* target = korm->SelectNearestPlayer(60.0f))
-                                    if (target->IsAlive() && target->GetQuestStatus(GilneasEndgame::QUEST_ENDGAME) == QUEST_STATUS_INCOMPLETE && korm->IsAIEnabled)
-                                        korm->AI()->AttackStart(target);
-                            }
-                        }
-                        // Nobody left to kill Korm for ~3 minutes: reset (ShatterCore :1733-1742).
-                        if (HasEligiblePlayerNearby(250.0f))
-                            _abandonedPolls = 0;
-                        else if (++_abandonedPolls >= 90)
-                        {
-                            ResetEvent();
-                            break;
-                        }
-                        _events.ScheduleEvent(EVENT_ENDGAME_KORM_POLL, 2s);
-                    }
-                    break;
-                case EVENT_ENDGAME_EXPLOSION:
-                    if (Creature* korm = ObjectAccessor::GetCreature(*me, _kormGuid))
-                        LogKorm(korm, "still alive at the explosion");
-                    BeginEscape();
-                    break;
-                case EVENT_ENDGAME_WYVERN_YELL:
-                    Talk(SAY_LORNA_WYVERNS);
-                    break;
-                case EVENT_ENDGAME_LAUNCH:
-                    LaunchWyverns();
-                    break;
-                case EVENT_ENDGAME_RESET:
-                    ResetEvent();
-                    break;
-                default:
-                    break;
-            }
-        }
+            _pollTimer -= diff;
     }
 
 private:
-    // ShatterCore gilneas_chapter_4.cpp:1760-1774 (Arm), timeline unchanged; EVENT_ENDGAME_DABU added.
+    void ClearRound()
+    {
+        _armed = false;
+        _lastSince = 0;
+        _kormGuid.Clear();
+        for (uint8 beat = 0; beat < BEAT_COUNT; ++beat)
+            _fired[beat] = false;
+    }
+
+    // Arming: a 26706 player is aboard. "Attack!" and the deck fight right away; beats already behind the ship's clock
+    // are skipped (a late rider gets the rest of the round).
     void Arm()
     {
-        _running = true;
-        _kormGuid.Clear();
-        _events.Reset();
+        using namespace GilneasEndgame;
 
-        _events.ScheduleEvent(EVENT_ENDGAME_ATTACK, 2100ms);
-        _events.ScheduleEvent(EVENT_ENDGAME_RAFTERS, 63700ms);
-        _events.ScheduleEvent(EVENT_ENDGAME_RAPPEL, 79900ms);
-        _events.ScheduleEvent(EVENT_ENDGAME_DESCEND, 94000ms);
-        _events.ScheduleEvent(EVENT_ENDGAME_HANDS_UP, 115600ms);
-        _events.ScheduleEvent(EVENT_ENDGAME_DABU, 119600ms);
-        _events.ScheduleEvent(EVENT_ENDGAME_DOWNSTAIRS, 126900ms);
-        _events.ScheduleEvent(EVENT_ENDGAME_FURNACE, 172300ms);
-        _events.ScheduleEvent(EVENT_ENDGAME_BIG_ORC, 183600ms);
+        if (_armed)
+            return;
+        _armed = true;
+
+        ShipClock clock = GetShipClock(me->GetTransport());
+        _lastSince = clock.valid ? clock.sinceArrival : 0;
+        for (uint8 beat = 0; beat < BEAT_COUNT; ++beat)
+            _fired[beat] = clock.valid && clock.sinceArrival >= BeatTime[beat];
+
+        _scheduler.Schedule(2100ms, [this](TaskContext /*context*/)
+        {
+            Talk(GilneasEndgame::SAY_LORNA_ATTACK);
+            EngageDeckWave(GilneasEndgame::DECK_TOP_MIN, GilneasEndgame::DECK_TOP_MAX);
+        });
     }
 
-    // #1028: a player who comes back already at the furnace (relog or server restart mid-boarding, or after a reset)
-    // never gets within 40 yd of the top deck again, so the boarding never armed and Korm kept IMMUNE_TO_PC.
-    // Resume at the furnace beat for that player instead of replaying the deck timeline.
-    void ArmAtFurnace()
+    void RunBeat(Beat beat)
     {
-        _running = true;
-        _kormGuid.Clear();
-        _events.Reset();
+        using namespace GilneasEndgame;
 
-        _events.ScheduleEvent(EVENT_ENDGAME_FURNACE, 2s);
-        _events.ScheduleEvent(EVENT_ENDGAME_BIG_ORC, 13300ms);
+        switch (beat)
+        {
+            case BEAT_RAFTERS:
+                Talk(SAY_LORNA_RAFTERS);
+                break;
+            case BEAT_RAPPEL:
+                Talk(SAY_LORNA_RAPPEL);
+                break;
+            case BEAT_DESCEND:
+                SquadDescend();
+                TeleportOnShip(me, LornaRaftersOffset);
+                break;
+            case BEAT_HANDS_UP:
+                TeleportOnShip(me, LornaBridgeOffset);
+                Talk(SAY_LORNA_HANDS_UP);
+                break;
+            case BEAT_DABU:
+                if (Creature* navigator = me->FindNearestCreature(NPC_GUNSHIP_NAVIGATOR, 100.0f))
+                    SayToBoarders(navigator, SAY_NAVIGATOR_DABU);
+                break;
+            case BEAT_DOWNSTAIRS:
+                Talk(SAY_LORNA_DOWNSTAIRS);
+                _scheduler.Schedule(4s, [this](TaskContext /*context*/) { TeleportOnShip(me, LornaFurnaceOffset); });
+                break;
+            case BEAT_FURNACE:
+                SayToBoarders(me, SAY_LORNA_FURNACE);
+                ActivateKorm();
+                break;
+            case BEAT_BIG_ORC:
+                SayToBoarders(me, SAY_LORNA_BIG_ORC);
+                break;
+            default:
+                break;
+        }
     }
 
-    bool HasEligiblePlayerAtFurnace() const
+    bool HasQuestPlayerNear(WorldObject const* from, float range) const
     {
-        Creature* korm = me->FindNearestCreature(GilneasEndgame::NPC_KORM_BONEGRIND, 250.0f);
-        if (!korm)
-            return false;
-
         std::list<Player*> players;
-        korm->GetPlayerListInGrid(players, 40.0f);
+        from->GetPlayerListInGrid(players, range);
         for (Player* player : players)
-            if (player->IsAlive() && player->GetQuestStatus(GilneasEndgame::QUEST_ENDGAME) == QUEST_STATUS_INCOMPLETE)
+            if (GilneasEndgame::IsQuestRider(player))
                 return true;
         return false;
     }
 
-    // Wave 27 (t439 cp9): the "say" lines (40 yd) never reached the boarding player while the yells (300 yd) did. The
-    // Navigator sits 72 yd from the top deck, and a player who follows the party down to Korm is ~85 yd below Lorna,
-    // who stays on the top deck in this static version (retail: she leads the party down). So the say-type lines go to
-    // every 26706 player of the boarding (same 150 yd as LaunchWyverns), each as a personal message.
+    bool HasQuestPlayerAtFurnace() const
+    {
+        if (Creature* korm = me->FindNearestCreature(GilneasEndgame::NPC_KORM_BONEGRIND, 250.0f))
+            return HasQuestPlayerNear(korm, 40.0f);
+        return false;
+    }
+
+    // The "say" lines (40 yd) never reached the boarding player on the big ship while the yells (300 yd) did (t439 cp9):
+    // the say-type lines go to every 26706 player of the boarding, each as a personal message.
     void SayToBoarders(Creature* speaker, uint8 group)
     {
         std::list<Player*> players;
@@ -3590,23 +3840,13 @@ private:
                 sCreatureTextMgr->SendChat(speaker, group, player, CHAT_MSG_ADDON, LANG_ADDON, TEXT_RANGE_PERSONAL);
     }
 
-    bool HasEligiblePlayerNearby(float range) const
-    {
-        std::list<Player*> players;
-        me->GetPlayerListInGrid(players, range);
-        for (Player* player : players)
-            if (player->IsAlive() && player->GetQuestStatus(GilneasEndgame::QUEST_ENDGAME) == QUEST_STATUS_INCOMPLETE)
-                return true;
-        return false;
-    }
-
-    // ShatterCore gilneas_chapter_4.cpp:1776-1797 (GetSquad, FindNearestGruntInBand).
     void GetSquad(std::list<Creature*>& squad, float radius) const
     {
         me->GetCreatureListWithEntryInGrid(squad, GilneasEndgame::NPC_WORGEN_WARRIOR_SHIP, radius);
         me->GetCreatureListWithEntryInGridAppend(squad, GilneasEndgame::NPC_GILNEAN_SHARPSHOOTER, radius);
     }
 
+    // deck bands are transport offsets (z), the ship's world z changes along the path
     Creature* FindNearestGruntInBand(WorldObject* from, float minZ, float maxZ) const
     {
         Creature* nearest = nullptr;
@@ -3614,7 +3854,7 @@ private:
         me->GetCreatureListWithEntryInGrid(grunts, GilneasEndgame::NPC_GUNSHIP_GRUNT, 120.0f);
         for (Creature* grunt : grunts)
         {
-            if (!grunt->IsAlive() || grunt->GetPositionZ() < minZ || grunt->GetPositionZ() > maxZ)
+            if (!grunt->IsAlive() || grunt->GetTransOffsetZ() < minZ || grunt->GetTransOffsetZ() > maxZ)
                 continue;
             if (!nearest || from->GetExactDist(grunt) < from->GetExactDist(nearest))
                 nearest = grunt;
@@ -3622,21 +3862,20 @@ private:
         return nearest;
     }
 
-    // ShatterCore gilneas_chapter_4.cpp:1799-1814 (EngageDeckWave), without Lorna's own AttackStart.
     void EngageDeckWave(float minZ, float maxZ)
     {
         std::list<Creature*> squad;
         GetSquad(squad, 50.0f);
         for (Creature* member : squad)
         {
-            if (!member->IsAlive() || member->IsInCombat() || member->GetPositionZ() < minZ || !member->IsAIEnabled)
+            if (!member->IsAlive() || member->IsInCombat() || member->GetTransOffsetZ() < minZ || member->GetTransOffsetZ() > maxZ || !member->IsAIEnabled)
                 continue;
             if (Creature* grunt = FindNearestGruntInBand(member, minZ, maxZ))
                 member->AI()->AttackStart(grunt);
         }
     }
 
-    // ShatterCore gilneas_chapter_4.cpp:1816-1837 (SquadDescend): cosmetic rappel of up to four warriors.
+    // cosmetic rappel of up to four warriors to the rope feet on the rafters, where they engage the grunts of that deck
     void SquadDescend()
     {
         using namespace GilneasEndgame;
@@ -3646,30 +3885,23 @@ private:
         size_t slot = 0;
         for (Creature* warrior : warriors)
         {
-            if (slot >= sizeof(SquadMidLevelPos) / sizeof(SquadMidLevelPos[0]))
+            if (slot >= sizeof(RopeFootOffset) / sizeof(RopeFootOffset[0]))
                 break;
-            if (!warrior->IsAlive() || warrior->GetPositionZ() < 170.0f)
+            if (!warrior->IsAlive() || warrior->GetTransOffsetZ() < DECK_TOP_MIN)
                 continue;
 
             warrior->AttackStop();
             warrior->CombatStop(true);
-            Position const& pos = SquadMidLevelPos[slot];
-            warrior->NearTeleportTo(pos.GetPositionX(), pos.GetPositionY(), pos.GetPositionZ(), pos.GetOrientation());
-            if (Creature* grunt = FindNearestGruntInBand(warrior, 120.0f, 140.0f))
+            TeleportOnShip(warrior, RopeFootOffset[slot]);
+            if (Creature* grunt = FindNearestGruntInBand(warrior, DECK_RAFTERS_MIN, DECK_RAFTERS_MAX))
                 if (warrior->IsAIEnabled)
                     warrior->AI()->AttackStart(grunt);
             ++slot;
         }
     }
 
-    // ShatterCore gilneas_chapter_4.cpp:1839-1852 (ActivateKorm). His template (unit_flags 768) keeps him
-    // IMMUNE_TO_PC|IMMUNE_TO_NPC until this beat; a respawn restores it.
-    // Wave 30 (t439 cp9): Korm stayed in the player's attacker list for 3+ min without landing a hit and 18 15-yd
-    // Shock Blasts cast 4.4 yd from his spawn missed him, so he had left the furnace room. ShatterCore also clears
-    // IMMUNE_TO_NPC, which lets the boarding squad (now standing on the deck, 2026_10_09_14) pull him away and leaves
-    // him somewhere on a deck with no navmesh. Only the player is released here: "Korm Bonegrind appears! Finish him
-    // off." (Wowpedia "Endgame (quest)" Notes). He keeps IMMUNE_TO_NPC, so only players engage him, and he
-    // waits at the furnace for one.
+    // Korm's template (unit_flags 768) keeps him IMMUNE_TO_PC|IMMUNE_TO_NPC until this beat; only the player is released
+    // ("Korm Bonegrind appears! Finish him off."), the squad stays out of the furnace room.
     void ActivateKorm()
     {
         if (Creature* korm = me->FindNearestCreature(GilneasEndgame::NPC_KORM_BONEGRIND, 250.0f))
@@ -3677,121 +3909,66 @@ private:
             _kormGuid = korm->GetGUID();
             korm->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_PC);
             korm->SetReactState(REACT_AGGRESSIVE);
-            Player* target = korm->SelectNearestPlayer(60.0f);
-            if (target && korm->IsAIEnabled)
-                korm->AI()->AttackStart(target);
-            LogKorm(korm, target ? "released, attacking the nearest player" : "released, no player within 60 yd");
+            if (Player* target = korm->SelectNearestPlayer(60.0f))
+                if (GilneasEndgame::IsQuestRider(target) && korm->IsAIEnabled)
+                    korm->AI()->AttackStart(target);
         }
         else
-            TC_LOG_ERROR("scripts", "[#506] Endgame: no live Korm Bonegrind 43567 within 250 yd of Lorna at the furnace beat");
+            TC_LOG_ERROR("scripts", "[#484] Endgame: no live Korm Bonegrind 43567 within 250 yd of Lorna at the furnace beat");
     }
 
-    // Trace of where Korm is and what he does. It was an ERROR-level harness diagnostic for #506 (closed); #540 lowered it to DEBUG.
-    void LogKorm(Creature* korm, char const* what) const
-    {
-        Unit* victim = korm->GetVictim();
-        Position const& home = korm->GetHomePosition();
-        TC_LOG_DEBUG("scripts", "[#506] Endgame Korm %s: pos=%.1f,%.1f,%.1f home=%.1f yd hp=%u/%u flags=0x%X combat=%u evade=%u victim=%s",
-            what, korm->GetPositionX(), korm->GetPositionY(), korm->GetPositionZ(), korm->GetExactDist(&home),
-            korm->GetHealth(), korm->GetMaxHealth(), korm->GetUInt32Value(UNIT_FIELD_FLAGS), uint32(korm->IsInCombat()),
-            uint32(korm->IsInEvadeMode()), victim ? victim->GetName().c_str() : "-");
-    }
-
-    // ShatterCore gilneas_chapter_4.cpp:1865-1879 (IsKormDead).
-    bool IsKormDead()
-    {
-        if (_kormGuid.IsEmpty())
-        {
-            if (Creature* korm = me->FindNearestCreature(GilneasEndgame::NPC_KORM_BONEGRIND, 250.0f))
-            {
-                _kormGuid = korm->GetGUID();
-                return !korm->IsAlive();
-            }
-            return true; // already killed and not yet respawned
-        }
-
-        Creature* korm = ObjectAccessor::GetCreature(*me, _kormGuid);
-        return !korm || !korm->IsAlive();
-    }
-
-    // #1029: the explosives go off on the ship's own clock, not on Korm's death. Wowpedia "Korm Bonegrind" Notes (MediaWiki
-    // API, 2026-10-30): "If he does not spawn, the event will eventually go on, and you will be able to complete the
-    // quest"; "Endgame (quest)" Notes: Lorna says "Just hold them off now!" and the explosives go off as the ship reaches the
-    // wall. Korm (level 12 elite, 30x health = 7410 hp, reference 5.4.8 data) is sized for Lorna's boarding party, which
-    // fights beside the player in the original event. Here the party stays on the decks (the ship has no navmesh, and a
-    // squad that could engage him pulled him off the furnace room in wave 30), so a quest-level player (about 450-890 hp,
-    // 10-15 dps) can not kill him alone: a level-24 warrior lost a 4.5-minute fight with Korm still at 28%. ShatterCore
-    // gated the escape on his death (IsKormDead only). Now his death brings the escape forward, and otherwise it starts
-    // 45 s after the furnace beat, when "hold them off" is over.
-    void BeginEscape()
-    {
-        _events.CancelEvent(EVENT_ENDGAME_KORM_POLL);
-        _events.CancelEvent(EVENT_ENDGAME_EXPLOSION);
-        _abandonedPolls = 0;
-        _events.ScheduleEvent(EVENT_ENDGAME_WYVERN_YELL, 750ms);
-        _events.ScheduleEvent(EVENT_ENDGAME_LAUNCH, 3200ms);
-        _events.ScheduleEvent(EVENT_ENDGAME_RESET, 123s);
-    }
-
-    // ShatterCore gilneas_chapter_4.cpp:1881-1896 (LaunchWyverns): 81779 gives the credit, summons the wyvern and
-    // seats the caster.
-    void LaunchWyverns()
+    // New round: squad and Lorna back to their transport home positions, Korm immune again; dead crew come back through
+    // their respawn timers.
+    void ResetRound()
     {
         using namespace GilneasEndgame;
 
-        std::list<Player*> players;
-        me->GetPlayerListInGrid(players, 150.0f);
-        for (Player* player : players)
-        {
-            if (!player->IsAlive() || player->GetQuestStatus(QUEST_ENDGAME) != QUEST_STATUS_INCOMPLETE)
-                continue;
+        _scheduler.CancelAll();
 
-            if (!player->GetVehicle())
-                player->CastSpell(player, SPELL_SUMMON_WYVERN_RIDE, true);
-            else
-                player->KilledMonsterCredit(NPC_FINALE_CREDIT);
-        }
-    }
-
-    // ShatterCore gilneas_chapter_4.cpp:1898-1914 (ResetEvent).
-    void ResetEvent()
-    {
         std::list<Creature*> squad;
         GetSquad(squad, 250.0f);
+        squad.push_back(me);
         for (Creature* member : squad)
         {
             if (!member->IsAlive())
                 continue;
             member->AttackStop();
             member->CombatStop(true);
-            Position const& home = member->GetHomePosition();
-            member->NearTeleportTo(home.GetPositionX(), home.GetPositionY(), home.GetPositionZ(), home.GetOrientation());
+            if (member->GetTransport())
+                TeleportOnShip(member, member->GetTransportHomePosition());
         }
 
-        _events.Reset();
-        _kormGuid.Clear();
-        _abandonedPolls = 0;
-        _running = false; // grunts and Korm come back through their respawn timers
+        if (Creature* korm = me->FindNearestCreature(NPC_KORM_BONEGRIND, 250.0f))
+        {
+            if (korm->IsAlive())
+            {
+                korm->AttackStop();
+                korm->CombatStop(true);
+                korm->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_PC);
+                korm->SetReactState(REACT_PASSIVE);
+                if (korm->GetTransport())
+                    TeleportOnShip(korm, korm->GetTransportHomePosition());
+            }
+        }
+
+        ClearRound();
     }
 
-    EventMap _events;
-    bool _running = false;
-    uint32 _armTimer = 2000;
-    uint32 _abandonedPolls = 0;
-    uint32 _kormPolls = 0;
+    TaskScheduler _scheduler;
+    bool _armed = false;
+    bool _fired[BEAT_COUNT] = { };
+    uint32 _pollTimer = 1000;
+    uint32 _lastSince = 0;
     ObjectGuid _kormGuid;
 };
 
-// #1024 - Rope 204428 (the two ropes on the top deck of the static gunship). This is the way down for the player.
-// Lorna yells "Everyone else, use the ropes to rappel down", and Wowpedia "Endgame (quest)" Notes (MediaWiki API,
-// 2026-10-30) say the boarding party rappels down and the player follows it to the captain's quarters, then down to
-// the engine room. In the ship's collision model (Nd_Hordegunship.wmo) the top deck (z 178.6) has no walkable link to
-// the rafters (z ~128.5). The rafters reach the furnace room (z 105.4, Korm Bonegrind) by a ramp. The DBC chain
-// 81425 -> 81422 "Jump 2" (control vehicle on a nearby rope 43793) + 81992 "Rope 2" has no target conditions and no
-// rope-vehicle movement in any source we have. So a click only cast 81422 and the player stayed on the top deck,
-// where Korm (released at the furnace beat) never got a player within reach, and Lorna's timeline waited for his death
-// indefinitely. Instead, the click moves the player to the rope-bottom mark under that rope, the same marks
-// SquadDescend uses for the squad.
+constexpr uint32 npc_lorna_crowley_endgame::BeatTime[];
+
+// Rope 204428 on the top deck of the gunship (transport passenger): the way down for the player. Lorna yells "Everyone
+// else, use the ropes to rappel down", and the top deck has no walkable link to the rafters in the ship's collision model
+// (Nd_Hordegunship.wmo). The DBC chain of the template (81425 -> 81422 "Jump 2" on a rope vehicle 43793 + 81992
+// "Rope 2") has no rope-vehicle movement in any source we have, so the click moves the player to the foot of that rope on
+// the rafters (the 43793 sniff positions), as transport offsets.
 class go_gilneas_gunship_rope : public GameObjectScript
 {
 public:
@@ -3801,27 +3978,40 @@ public:
     {
         using namespace GilneasEndgame;
 
-        if (go->GetMapId() != 654 || go->GetPositionZ() < 170.0f)
-            return false; // not a top-deck rope of the static gunship: default use
+        Transport* ship = go->GetTransport();
+        if (!ship || go->GetTransOffsetZ() < DECK_TOP_MIN)
+            return false; // not a top-deck rope of the gunship: default use
 
         if (!player->IsAlive() || player->GetVehicle())
             return true;
 
-        Position const* bottom = nullptr;
-        for (Position const& pos : SquadMidLevelPos)
-            if (!bottom || go->GetExactDist2dSq(&pos) < go->GetExactDist2dSq(bottom))
-                bottom = &pos;
+        // the player must be a passenger too (the client reports the transport on landing); otherwise land him on it
+        if (player->GetTransport() != ship)
+            ship->AddPassenger(player);
 
-        player->NearTeleportTo(bottom->GetPositionX(), bottom->GetPositionY(), bottom->GetPositionZ() + 0.5f, bottom->GetOrientation());
+        Position const* foot = nullptr;
+        float best = 0.0f;
+        for (Position const& pos : RopeFootOffset)
+        {
+            float dist = (pos.GetPositionX() - go->GetTransOffsetX()) * (pos.GetPositionX() - go->GetTransOffsetX())
+                + (pos.GetPositionY() - go->GetTransOffsetY()) * (pos.GetPositionY() - go->GetTransOffsetY());
+            if (!foot || dist < best)
+            {
+                foot = &pos;
+                best = dist;
+            }
+        }
+
+        Position target = *foot;
+        target.m_positionZ += 0.5f;
+        TeleportOnShip(player, target);
         return true;
     }
 };
 
-// #506 - Wyvern 43713 (vehicle 983, summoned and ridden through 81779): loop off the ship, then the escape to Keel
-// Harbor. Port of ShatterCore npc_gilneas_endgame_wyvern (gilneas_chapter_4.cpp:1923-2014), written like the
-// hippogryph above: vehicle 983's seat can control (VEHICLE_SEAT_FLAG_CAN_CONTROL), so OnCharmed is kept and client
-// control is dropped. ShatterCore's "explosion" casts at the loop end (81928/81927) are left out: in this DBC they
-// are "Force Cast Seat 2"/"Seat 2" (a seat change), not an explosion.
+// Wyvern 43713 (vehicle 983, summoned and ridden through 81779 at the wall): the escape to Keel Harbor. Written like the
+// hippogryph: vehicle 983's seat can control, so OnCharmed is kept and client control is dropped once the client has the
+// vehicle.
 struct npc_wyvern_endgame : public ScriptedAI
 {
     npc_wyvern_endgame(Creature* creature) : ScriptedAI(creature) { }
@@ -3830,6 +4020,9 @@ struct npc_wyvern_endgame : public ScriptedAI
     {
         me->SetReactState(REACT_PASSIVE);
         me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_PC | UNIT_FLAG_IMMUNE_TO_NPC);
+        // summoned in the air at the wall: fly from the first tick, not only after the rider is seated
+        me->SetCanFly(true);
+        me->SetDisableGravity(true);
     }
 
     void AttackStart(Unit* /*who*/) override { }
@@ -3843,6 +4036,8 @@ struct npc_wyvern_endgame : public ScriptedAI
         if (!who || who->GetTypeId() != TYPEID_PLAYER)
             return;
 
+        TC_LOG_ERROR("scripts", "[#484] Endgame: wyvern rider {} {} at {} {} {} (arrived {})", who->GetName(), apply ? "boarded" : "left", who->GetPositionX(), who->GetPositionY(), who->GetPositionZ(), _arrived);
+
         if (!apply)
         {
             if (!_arrived)
@@ -3854,15 +4049,37 @@ struct npc_wyvern_endgame : public ScriptedAI
             return;
 
         _riderGuid = who->GetGUID();
-        who->ToPlayer()->SetClientControl(me, false);
-        me->SetCanFly(true);
-        me->SetDisableGravity(true);
-        me->SetSpeed(MOVE_RUN, 16.0f / 7.0f, true);
-        me->SetSpeed(MOVE_FLIGHT, 16.0f / 7.0f, true);
+        DetachFromShip(who, "wyvern boarded");
+        for (uint32 delay : { 100u, 300u, 700u, 1500u, 3000u, 6000u, 12000u })
+            _scheduler.Schedule(Milliseconds(delay), [this](TaskContext /*context*/)
+            {
+                if (Player* rider = ObjectAccessor::GetPlayer(*me, _riderGuid))
+                    DetachFromShip(rider, "wyvern ride");
+            });
+        if (TempSummon* summon = me->ToTempSummon())
+            summon->SetTempSummonType(TEMPSUMMON_MANUAL_DESPAWN);
 
-        _scheduler.Schedule(2s, [this](TaskContext /*context*/)
+        // summoned next to a rider who just left the ship; never fly in the ship's frame
+        if (Transport* ship = me->GetTransport())
+            ship->RemovePassenger(me);
+
+        _scheduler.Schedule(1000ms, [this](TaskContext /*context*/)
         {
-            me->GetMotionMaster()->MoveSmoothPath(POINT_WYVERN_LOOP, WyvernLoopPath, sizeof(WyvernLoopPath) / sizeof(WyvernLoopPath[0]), false, true);
+            Player* rider = ObjectAccessor::GetPlayer(*me, _riderGuid);
+            if (!rider || rider->GetVehicleBase() != me)
+                return;
+            rider->SetClientControl(me, false);
+            me->SetCanFly(true);
+            me->SetDisableGravity(true);
+            me->SetSpeed(MOVE_RUN, 24.0f / 7.0f, true);
+            me->SetSpeed(MOVE_FLIGHT, 24.0f / 7.0f, true);
+        });
+
+        _scheduler.Schedule(2500ms, [this](TaskContext /*context*/)
+        {
+            if (Player* rider = ObjectAccessor::GetPlayer(*me, _riderGuid))
+                if (rider->GetVehicleBase() == me)
+                    me->GetMotionMaster()->MoveSmoothPath(POINT_WYVERN_ESCAPE, WyvernEscapePath, sizeof(WyvernEscapePath) / sizeof(WyvernEscapePath[0]), false, true);
         });
     }
 
@@ -3873,18 +4090,7 @@ struct npc_wyvern_endgame : public ScriptedAI
         if (type != EFFECT_MOTION_TYPE)
             return;
 
-        if (pointId == POINT_WYVERN_LOOP)
-        {
-            me->SetSpeed(MOVE_RUN, 24.0f / 7.0f, true);
-            me->SetSpeed(MOVE_FLIGHT, 24.0f / 7.0f, true);
-            // Start the next spline outside this movement generator's finalize (as npc_hippogryph does).
-            _scheduler.Schedule(100ms, [this](TaskContext /*context*/)
-            {
-                me->GetMotionMaster()->MoveSmoothPath(GilneasEndgame::POINT_WYVERN_ESCAPE, GilneasEndgame::WyvernEscapePath,
-                    sizeof(GilneasEndgame::WyvernEscapePath) / sizeof(GilneasEndgame::WyvernEscapePath[0]), false, true);
-            });
-        }
-        else if (pointId == POINT_WYVERN_ESCAPE && !_arrived)
+        if (pointId == POINT_WYVERN_ESCAPE && !_arrived)
         {
             _arrived = true;
             _scheduler.Schedule(500ms, [this](TaskContext /*context*/)
@@ -4882,7 +5088,8 @@ void AddSC_gilneas()
     new creature_script<npc_drowning_watchman>("npc_drowning_watchman");
     new creature_script<npc_crash_survivor>("npc_crash_survivor");
     new creature_script<npc_tobias_mistmantle_endgame>("npc_tobias_mistmantle_endgame");
-    new npc_hippogryph_endgame();
+    new transport_gilneas_orc_gunship();
+    new spell_script<spell_gilneas_summon_hippogryph>("spell_gilneas_summon_hippogryph");
     new creature_script<npc_hippogryph>("npc_hippogryph");
     new creature_script<npc_lorna_crowley_endgame>("npc_lorna_crowley_endgame");
     new go_gilneas_gunship_rope();

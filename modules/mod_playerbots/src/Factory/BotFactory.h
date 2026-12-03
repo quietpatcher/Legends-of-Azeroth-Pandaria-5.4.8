@@ -15,7 +15,8 @@ public:
     void Randomize(bool incremental);
     void ClearEverything();
 
-    void InitEquipment(bool incremental, bool second_chance = false);
+    // emptyOnly (to-do 479): only slots that hold nothing are filled, a worn piece is never replaced
+    void InitEquipment(bool incremental, bool second_chance = false, bool emptyOnly = false);
     void InitPet();
     void InitTalentsTree(bool reset, int32 forceRole = -1);   // to-do 265: forceRole 0 tank / 1 healer / 2 dps
 private:
