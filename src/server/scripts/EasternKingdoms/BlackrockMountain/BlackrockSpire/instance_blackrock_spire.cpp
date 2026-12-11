@@ -23,6 +23,7 @@
 #include "GridNotifiers.h"
 #include "GridNotifiersImpl.h"
 #include "InstanceScript.h"
+#include <vector>
 #include "ScriptedCreature.h"
 #include "blackrock_spire.h"
 
@@ -443,86 +444,70 @@ public:
             }
         }
 
+        // ubrs-runes: the Dragonspire Hall rune puzzle works without a click, as on retail: the runes start lit
+        // (GO state 0 = ACTIVE), a rune goes out (READY) by itself when every Dreadweaver/Summoner/Veteran of its room is dead, and
+        // when all seven are out the doors open. Before: a rune only counted after a player click, which the client does not offer
+        // (flat decal, no tooltip), and the room mobs were kept in a [7][5] array while rooms 2 and 4 hold 7 and 8 spawns (overflow).
         void Dragonspireroomstore()
         {
-            uint8 creaturecount;
-
             for (uint8 i = 0; i < 7; ++i)
-            {
-                creaturecount = 0;
+                StoreRoomMobs(i);
+        }
 
-                if (GameObject* rune = instance->GetGameObject(go_roomrunes[i]))
-                {
-                    for (uint8 ii = 0; ii < 3; ++ii)
-                    {
-                        std::list<Creature*> creatureList;
-                        GetCreatureListWithEntryInGrid(creatureList, rune, DragonspireMobs[ii], 15.0f);
-                        for (std::list<Creature*>::iterator itr = creatureList.begin(); itr != creatureList.end(); ++itr)
-                        {
-                            if (Creature* creatureList = *itr)
-                            {
-                                runecreaturelist[i] [creaturecount] = creatureList->GetGUID();
-                                ++creaturecount;
-                            }
-                        }
-                    }
-                }
+        void StoreRoomMobs(uint8 i)
+        {
+            runecreaturelist[i].clear();
+            GameObject* rune = instance->GetGameObject(go_roomrunes[i]);
+            if (!rune)
+                return;
+            for (uint8 ii = 0; ii < 3; ++ii)
+            {
+                std::list<Creature*> creatureList;
+                GetCreatureListWithEntryInGrid(creatureList, rune, DragonspireMobs[ii], 15.0f);
+                for (Creature* mob : creatureList)
+                    runecreaturelist[i].push_back(mob->GetGUID());
             }
         }
 
         void Dragonspireroomcheck()
         {
-            Creature* mob = NULL;
-            GameObject* rune = NULL;
+            static uint32 const runeData[7] = { DATA_HALL_RUNE_1, DATA_HALL_RUNE_2, DATA_HALL_RUNE_3, DATA_HALL_RUNE_4,
+                                                DATA_HALL_RUNE_5, DATA_HALL_RUNE_6, DATA_HALL_RUNE_7 };
 
             for (uint8 i = 0; i < 7; ++i)
             {
-                bool _mobAlive = false;
-                rune = instance->GetGameObject(go_roomrunes[i]);
+                if (GetBossState(runeData[i]) == DONE)
+                    continue;
+
+                GameObject* rune = instance->GetGameObject(go_roomrunes[i]);
                 if (!rune)
                     continue;
 
-                if (rune->GetGoState() == GO_STATE_ACTIVE)
+                if (runecreaturelist[i].empty())
+                    StoreRoomMobs(i);
+                if (runecreaturelist[i].empty())
+                    continue;   // room not loaded yet: the rune stays lit
+
+                bool mobAlive = false;
+                for (ObjectGuid const& guid : runecreaturelist[i])
                 {
-                    for (uint8 ii = 0; ii < 5; ++ii)
+                    Creature* mob = instance->GetCreature(guid);
+                    if (mob && mob->IsAlive())
                     {
-                        mob = instance->GetCreature(runecreaturelist[i][ii]);
-                        if (mob && mob->IsAlive())
-                            _mobAlive = true;
+                        mobAlive = true;
+                        break;
                     }
                 }
 
-                if (!_mobAlive && rune->GetGoState() == GO_STATE_ACTIVE)
+                if (mobAlive)
                 {
-                    HandleGameObject(ObjectGuid::Empty, false, rune);
-
-                    switch (rune->GetEntry())
-                    {
-                        case GO_HALL_RUNE_1:
-                            SetBossState(DATA_HALL_RUNE_1, DONE);
-                            break;
-                        case GO_HALL_RUNE_2:
-                            SetBossState(DATA_HALL_RUNE_2, DONE);
-                            break;
-                        case GO_HALL_RUNE_3:
-                            SetBossState(DATA_HALL_RUNE_3, DONE);
-                            break;
-                        case GO_HALL_RUNE_4:
-                            SetBossState(DATA_HALL_RUNE_4, DONE);
-                            break;
-                        case GO_HALL_RUNE_5:
-                            SetBossState(DATA_HALL_RUNE_5, DONE);
-                            break;
-                        case GO_HALL_RUNE_6:
-                            SetBossState(DATA_HALL_RUNE_6, DONE);
-                            break;
-                        case GO_HALL_RUNE_7:
-                            SetBossState(DATA_HALL_RUNE_7, DONE);
-                            break;
-                        default:
-                            break;
-                    }
+                    if (rune->GetGoState() != GO_STATE_ACTIVE)
+                        HandleGameObject(ObjectGuid::Empty, true, rune);   // clicked out too early: lit again
+                    continue;
                 }
+
+                HandleGameObject(ObjectGuid::Empty, false, rune);
+                SetBossState(runeData[i], DONE);
             }
 
             if (GetBossState(DATA_HALL_RUNE_1) == DONE && GetBossState(DATA_HALL_RUNE_2) == DONE && GetBossState(DATA_HALL_RUNE_3) == DONE &&
@@ -606,7 +591,7 @@ public:
             ObjectGuid go_blackrockaltar;
             ObjectGuid go_roomrunes[7];
             ObjectGuid go_emberseerrunes[7];
-            ObjectGuid runecreaturelist[7][5];
+            std::vector<ObjectGuid> runecreaturelist[7];
             ObjectGuid go_portcullis_active;
             ObjectGuid go_portcullis_tobossrooms;
     };
