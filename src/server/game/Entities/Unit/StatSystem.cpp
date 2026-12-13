@@ -1271,6 +1271,24 @@ void Creature::UpdateDamagePhysical(WeaponAttackType attType)
     float dmg_multiplier = GetCreatureTemplate()->dmg_multiplier;
     if (auto mod = sObjectMgr->SelectDifficultyInfo(GetMap(), GetEntry()))
         dmg_multiplier *= mod->DamageMod;
+    else if (Map const* map = GetMap())
+    {
+        // Open world elites and rares have no difficulty row (rows exist for instance maps only). Give them the
+        // damage of a heroic dungeon elite of the same expansion: the own heroic row when there is one, otherwise
+        // the median heroic dungeon elite modifier of that expansion. Instances, battlegrounds, scenarios, world
+        // bosses and normal creatures are not affected.
+        static float const openWorldEliteDamageMod[] = { 2.15f, 2.36f, 5.16f, 2.0f, 3.0f };
+        uint32 const rank = GetCreatureTemplate()->rank;
+        uint32 const expansion = GetCreatureTemplate()->expansion;
+        if ((rank == CREATURE_ELITE_ELITE || rank == CREATURE_ELITE_RAREELITE || rank == CREATURE_ELITE_RARE)
+            && !map->Instanceable() && !map->IsBattlegroundOrArena() && expansion < 5)
+        {
+            if (auto heroic = sObjectMgr->GetCreatureDifficultyInfo(DUNGEON_DIFFICULTY_HEROIC, GetEntry()))
+                dmg_multiplier *= heroic->DamageMod;
+            else
+                dmg_multiplier *= openWorldEliteDamageMod[expansion];
+        }
+    }
 
     float att_pwr_change = GetTotalAttackPowerValue(attType);
 
