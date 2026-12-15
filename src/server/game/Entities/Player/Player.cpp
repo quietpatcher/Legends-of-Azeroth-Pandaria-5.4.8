@@ -5661,6 +5661,11 @@ void Player::CleanupChannels()
 
 void Player::UpdateLocalChannels(uint32 newZone)
 {
+    // zone changes run on the map-update threads, and the ChannelMgr and Channel member lists are shared
+    // by every map, so two players changing zones on different maps at once raced on the same containers
+    static std::mutex channelsLock;
+    std::lock_guard<std::mutex> guard(channelsLock);
+
     if (GetSession()->PlayerLoading() && !IsBeingTeleportedFar())
         return;                                              // The client handles it automatically after loading, but not after teleporting
 
@@ -17739,7 +17744,7 @@ uint16 Player::GetReqKillOrCastCurrentCount(uint32 quest_id, int32 entry)
     if (!qInfo)
         return 0;
 
-    if (qInfo->HasQuestObjectiveType(QUEST_OBJECTIVE_ITEM))
+    if (qInfo->HasQuestObjectiveType(QUEST_OBJECTIVE_MONSTER))
         for (auto const& questObjective : qInfo->Objectives)
             if (questObjective.Type == QUEST_OBJECTIVE_MONSTER && questObjective.ObjectID == entry)
                 return GetQuestObjectiveCounter(questObjective.ID);
@@ -19089,12 +19094,16 @@ bool Player::LoadFromDB(ObjectGuid guid, CharacterDatabaseQueryHolder const& hol
         ObjectGuid transGUID(HighGuid::Mo_Transport, transLowGUID);
 
         Transport* transport = nullptr;
-        if (GameObject* go = GetMap()->GetGameObject(transGUID))
-            transport = go->ToTransport();
+        // use the map resolved above, not GetMap(): SetMap() has not run yet here, so GetMap() asserted
+        // and the server crashed when a character that logged out on a boat, zeppelin or elevator logged in
+        if (map)
+            if (GameObject* go = map->GetGameObject(transGUID))
+                transport = go->ToTransport();
 
         if (transport)
         {
-            float x = fields[26].GetFloat(), y = fields[27].GetFloat(), z = fields[28].GetFloat(), o = fields[29].GetFloat();
+            // the offsets are trans_x..trans_o = fields[27..30] (CHAR_SEL_CHARACTER: 26 is talentTree, 31 is transguid)
+            float x = fields[27].GetFloat(), y = fields[28].GetFloat(), z = fields[29].GetFloat(), o = fields[30].GetFloat();
             m_movementInfo.transport.pos.Relocate(x, y, z, o);
             transport->CalculatePassengerPosition(x, y, z, &o);
 

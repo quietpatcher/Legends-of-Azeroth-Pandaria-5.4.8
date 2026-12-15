@@ -467,6 +467,25 @@ void Map::AddToGrid(DynamicObject* obj, Cell const& cell)
     obj->SetCurrentCell(cell);
 }
 
+// Corpses and bones are owned by _corpsesByCell (Map::AddCorpse), and ObjectWorldLoader::Visit(CorpseMapType&)
+// links every one of them into the grid when the grid's object data is loaded. Map::AddToMap only creates (not
+// loads) the grid of a non-active object, so a corpse added to a created but unloaded grid was linked here and
+// again by the loader later (GridObject::AddToGrid assert). Link it here only when the grid is already loaded;
+// otherwise the loader links it exactly once. RemoveCorpse handles a corpse that is in world but not in a grid.
+// TrinityCore 8c9ea7782a + ec1583df67.
+template<>
+void Map::AddToGrid(Corpse* obj, Cell const& cell)
+{
+    NGridType* grid = getNGrid(cell.GridX(), cell.GridY());
+    if (grid->isGridObjectDataLoaded())
+    {
+        if (obj->IsWorldObject())
+            grid->GetGridType(cell.CellX(), cell.CellY()).AddWorldObject(obj);
+        else
+            grid->GetGridType(cell.CellX(), cell.CellY()).AddGridObject(obj);
+    }
+}
+
 template<class T>
 void Map::SwitchGridContainers(T* /*obj*/, bool /*on*/) { }
 
@@ -615,20 +634,33 @@ bool Map::EnsureGridLoaded(const Cell &cell)
     NGridType *grid = getNGrid(cell.GridX(), cell.GridY());
 
     ASSERT(grid != NULL);
-    if (!isGridObjectDataLoaded(cell.GridX(), cell.GridY()))
+
+    // Two threads can reach this for the same cell at once: a map-update worker (visibility, Map::Visit) and
+    // another thread adding an object synchronously (a teleport or login AddToMap). The unprotected
+    // check-then-set let both see "not loaded" and both run LoadN(), spawning every creature of the grid
+    // twice. Claim the load under GridLock, the mutex EnsureGridCreated already uses. The lock is released
+    // before LoadN(): a creature summoning another one during the load re-enters EnsureGridCreated on this
+    // thread, and GridLock is not recursive.
+    bool needsLoad = false;
     {
-        TC_LOG_DEBUG("maps", "Loading grid[{}, {}] for map {} instance {}", cell.GridX(), cell.GridY(), GetId(), i_InstanceId);
-
-        setGridObjectDataLoaded(true, cell.GridX(), cell.GridY());
-
-        ObjectGridLoader loader(*grid, this, cell);
-        loader.LoadN();
-
-        Balance();
-        return true;
+        std::lock_guard<std::mutex> guard(GridLock);
+        if (!isGridObjectDataLoaded(cell.GridX(), cell.GridY()))
+        {
+            setGridObjectDataLoaded(true, cell.GridX(), cell.GridY());
+            needsLoad = true;
+        }
     }
 
-    return false;
+    if (!needsLoad)
+        return false;
+
+    TC_LOG_DEBUG("maps", "Loading grid[{}, {}] for map {} instance {}", cell.GridX(), cell.GridY(), GetId(), i_InstanceId);
+
+    ObjectGridLoader loader(*grid, this, cell);
+    loader.LoadN();
+
+    Balance();
+    return true;
 }
 
 void Map::LoadGrid(float x, float y)
@@ -2796,6 +2828,17 @@ ZLiquidStatus GridMap::GetLiquidStatus(float x, float y, float z, uint8 ReqLiqui
 
 inline GridMap* Map::GetGrid(float x, float y)
 {
+    // A position outside the world or NaN (a random offset near a map edge, bad POI data, a bad teleport
+    // target) gave a grid coordinate outside the array and tripped the ASSERT in Map::getNGrid. Refuse it
+    // and log the first few; every caller of GetGrid already handles a null grid.
+    if (!Trinity::IsValidMapCoord(x, y))
+    {
+        static std::atomic<uint32> refused{ 0 };
+        if (refused.fetch_add(1) < 25)
+            TC_LOG_ERROR("maps", "Map::GetGrid: refused an out-of-world grid lookup on map {} at ({}, {})", GetId(), x, y);
+        return nullptr;
+    }
+
     // half opt method
     int gx=(int)(32-x/SIZE_OF_GRIDS);                       //grid x
     int gy=(int)(32-y/SIZE_OF_GRIDS);                       //grid y
@@ -4763,9 +4806,11 @@ void Map::SetZoneOverrideLight(uint32 zoneId, uint32 areaLightId, uint32 overrid
 
 bool Map::HasEnoughWater(WorldObject const* searcher, float x, float y, float z) const
 {
-    LiquidData* liquidData = nullptr;
-    ZLiquidStatus status = GetLiquidStatus(searcher->GetPhaseMask(), x, y, z, MAP_ALL_LIQUIDS, liquidData, searcher->GetCollisionHeight());
-    return (status & LIQUID_MAP_UNDER_WATER) != 0 && HasEnoughWater(searcher, liquidData);
+    // GetLiquidStatus only fills the data when it gets a real object; the null pointer used here was
+    // dereferenced by the overload below whenever the position was under water
+    LiquidData liquidData;
+    ZLiquidStatus status = GetLiquidStatus(searcher->GetPhaseMask(), x, y, z, MAP_ALL_LIQUIDS, &liquidData, searcher->GetCollisionHeight());
+    return (status & LIQUID_MAP_UNDER_WATER) != 0 && HasEnoughWater(searcher, &liquidData);
 }
 
 bool Map::HasEnoughWater(WorldObject const* searcher, const LiquidData* liquidData) const

@@ -16,6 +16,7 @@
 #include "LootMgr.h"
 #include "Map.h"
 #include "MotionMaster.h"
+#include "MoveSpline.h"
 #include "PathGenerator.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
@@ -310,6 +311,8 @@ bool BotLifeMgr::MaintainInstanceParty(Group* group, BotLifeParty& party, Player
     PlayerbotAI* leaderAI = GET_PLAYERBOT_AI(leader);
     // the last encounter of this dungeon finder entry is down - that is the clear (maps with several
     // wings counted the other wings' bosses too); the dungeon's quests are handed in first (up to three minutes)
+    if (leaderAI)
+        leaderAI->life.dungeonLfgId = d.id;   // (final-first) read by the leader on the map thread
     bool const finalDown = leaderAI && leader->GetMapId() == d.map && BotLifeFinalBossDown(leader, d.id);
     if (finalDown && !leaderAI->life.dungeonDone && !leader->IsInCombat())
     {
@@ -1103,6 +1106,21 @@ static float RealPlayerDist(Player* bot, Player* member, BotLifeInfo& t, uint32 
     return result;
 }
 
+// A one-way drop/jump link is one near vertical spline segment with no floor under it: stopping or re-pathing on it
+// leaves the bot hanging in the air (Wailing Caverns). Judged on the segment, not on the floor height, because
+// geometry just under the line (a rock in the Wailing Caverns shaft) would read as ground halfway down.
+static bool MidDrop(Player* bot)
+{
+    if (bot->IsInWater() || bot->IsFlying() || bot->movespline->Finalized())
+        return false;
+    auto const& spline = bot->movespline->_Spline();
+    int32 const idx = bot->movespline->_currentSplineIdx();
+    G3D::Vector3 const& from = spline.getPoint(idx);
+    G3D::Vector3 const& to = spline.getPoint(idx + 1);
+    float const dz = std::fabs(from.z - to.z);
+    return dz > 4.0f && dz > 2.0f * (from.xy() - to.xy()).length();
+}
+
 bool BotLifeMgr::PartyLeaderWait(Player* bot, BotLifeInfo& t, uint32 now)
 {
     bool wait = false;
@@ -1157,7 +1175,7 @@ bool BotLifeMgr::PartyLeaderWait(Player* bot, BotLifeInfo& t, uint32 now)
                 t.realWalkBack = false;
             else if (t.realWalkBack || dist > 40.0f)   // 25-40 yd: the lead only holds (below); walking back at 25 yd pushed it to and fro
             {
-                if (!t.realWalkAt || now - t.realWalkAt >= 1500)
+                if ((!t.realWalkAt || now - t.realWalkAt >= 1500) && !MidDrop(bot))
                 {
                     PathGenerator path(bot);
                     path.CalculatePath(farPlayer->GetPositionX(), farPlayer->GetPositionY(), farPlayer->GetPositionZ(), false);
@@ -1223,7 +1241,7 @@ bool BotLifeMgr::PartyLeaderWait(Player* bot, BotLifeInfo& t, uint32 now)
                     TC_LOG_INFO("playerbots", "BotLife {}: holds for the real player {} ({} yd by path, waits until 15 yd, {} s)", bot->GetName(),
                         farPlayer ? farPlayer->GetName() : std::string("-"), uint32(farDist), uint32((now - t.realWaitSince) / 1000));
                 }
-                if (bot->isMoving())
+                if (bot->isMoving() && !MidDrop(bot))
                     bot->StopMoving();
                 return true;
             }
@@ -1263,7 +1281,7 @@ bool BotLifeMgr::PartyLeaderWait(Player* bot, BotLifeInfo& t, uint32 now)
             t.partyWaitSince = 0;   // walk on for a while, then wait again
         return false;
     }
-    if (bot->isMoving())
+    if (bot->isMoving() && !MidDrop(bot))
         bot->StopMoving();
     return true;
 }

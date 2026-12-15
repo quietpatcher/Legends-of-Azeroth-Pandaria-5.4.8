@@ -333,10 +333,15 @@ void AddSC_boss_beauty();
 void AddSC_boss_ascendant_lord_obsidius();
 
 void AddSC_arathi_highlands();
+void AddSC_badlands_titans();
+void AddSC_badlands_stories();
 void AddSC_blasted_lands();
 void AddSC_burning_steppes();
 void AddSC_duskwood();
 void AddSC_eastern_plaguelands();
+void AddSC_badlands_fuselight();
+void AddSC_badlands_companions();
+void AddSC_badlands_rhea();
 void AddSC_eversong_woods();
 void AddSC_ghostlands();
 void AddSC_gilneas();
@@ -1381,10 +1386,15 @@ void AddEasternKingdomsScripts()
     AddSC_boss_ascendant_lord_obsidius();
 
     AddSC_arathi_highlands();
+    AddSC_badlands_titans();
+    AddSC_badlands_stories();
     AddSC_blasted_lands();
     AddSC_burning_steppes();
     AddSC_duskwood();
     AddSC_eastern_plaguelands();
+    AddSC_badlands_fuselight();
+    AddSC_badlands_companions();
+    AddSC_badlands_rhea();
     AddSC_eversong_woods();
     AddSC_ghostlands();
     AddSC_gilneas();

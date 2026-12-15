@@ -1,0 +1,2 @@
+-- Rollback of 2026_12_19_17_world.sql (values read from world on dev before the update).
+-- The update changes nothing on this database.

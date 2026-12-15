@@ -55,6 +55,8 @@
 namespace
 {
     constexpr uint32 DUNGEON_TARGET_TIMEOUT = 120000;     // walking to one spawn
+    constexpr uint32 DUNGEON_TARGET_WALLCLOCK = 180000;   // (progress-limit) trash target still far away this long after the pick
+    constexpr uint32 DUNGEON_FINAL_FIRST = 480000;        // (final-first) no further boss this long: the last boss goes first
     constexpr uint32 DUNGEON_ENGAGE_TIMEOUT = 20000;      // near a target without getting into combat
 
     bool IsInstanceCandidate(Player* bot)
@@ -83,13 +85,21 @@ namespace
     // a MoP boss that stays UNIT_FLAG_NON_ATTACKABLE until a set of gate creatures has been killed.
     // The gate mobs are passive/neutral, so after a bot disengages they evade and the normal target filter skips them,
     // ending the run with 0 bosses. The kill-gate re-engages the nearest living gate mob until the boss opens up.
-    struct BotLifeKillGate { uint32 bossEntry; std::set<uint32> gateEntries; };
+    // doneFirst: encounters (boss ids of the instance script) that must be done before the gate is tried; the gate mobs stand
+    // behind doors those encounters keep shut, and a gate mob that is given up behind a held door is not picked again
+    struct BotLifeKillGate { uint32 bossEntry; std::set<uint32> gateEntries; std::vector<uint32> doneFirst; };
     static const std::unordered_map<uint32, BotLifeKillGate> s_killGates =
     {
         // Stormstout Brewery (961): Ook-Ook (56637) unseals after 40 hozen die (the 7 hozen entries the instance counts)
-        { 961, { 56637, { 56862, 56863, 56924, 59605, 59684, 57097, 56927 } } },
+        { 961, { 56637, { 56862, 56863, 56924, 59605, 59684, 57097, 56927 }, {} } },
         // Deadmines (36): Foe Reaper 5000 (43778) comes on line after 4 Defias Watchers / Reapers died
-        { 36, { 43778, { 47403, 47404 } } },
+        { 36, { 43778, { 47403, 47404 }, {} } },
+        // Temple of the Jade Serpent (960): the Sha of Doubt (56439) stays sealed until Liu Flameheart is done, and the
+        // instance script summons Liu only when 17 Minions of Doubt (57109) / Lesser Sha (58319) have died: the 17 spawns
+        // of the courtyard. With Wise Mari dead no listed boss is attackable, so the courtyard counted as leftover trash:
+        // the party killed what it happened to pull on the way, walked on to the sealed Sha of Doubt and fought his
+        // figments until the run ended. The courtyard opens when Wise Mari (0) and Lorewalker Stonestep (1) are done.
+        { 960, { 56439, { 57109, 58319 }, { 0, 1 } } },
     };
 
     // quest givers and enders inside the dungeons (map -> spawns); filled once by LoadDungeons
@@ -206,8 +216,11 @@ namespace
         { 32,  { 9196, 9236, 9237, 10596, 10584, 9736, 10220, 10268, 9568 } },   // Omokk, Vosh'gajin, Voone, Smolderweb, Urok, Zigris, Halycon, Gizrul, Wyrmthalak
         { 330, { 9816, 10264, 10899, 10429, 10339, 10430, 10363 } },             // Emberseer, Solakar, Goraluk, Rend, Gyth, The Beast, Drakkisath
         // Blackrock Depths - Upper City (276): ends at Emperor Dagran Thaurissan (Warcraft Wiki 'Blackrock Depths', Dungeon Finder tips),
-        // on the way Ambassador Flamelash, The Seven and Magmus (YouTube 'Blackrock Depths - Upper City complete dungeon'). The
-        // Detention Block (30) has no list: it ends at High Interrogator Gerstahn near the entrance and keeps the whole map.
+        // on the way Ambassador Flamelash, The Seven and Magmus (YouTube 'Blackrock Depths - Upper City complete dungeon').
+        // Detention Block (30): DungeonEncounter.dbc 227-235 of map 230, Gerstahn to Bael'Gar (entries: instance_encounters).
+        // Neither DungeonEncounter.dbc nor LfgDungeons.dbc names the wing of an encounter; the split before General Angerforge
+        // follows the Icy Veins 'Detention Block' / 'Upper City' guides. The run still ends at High Interrogator Gerstahn.
+        { 30,  { 9018, 9025, 9319, 10096, 9024, 9017, 9041, 9056, 9016 } },   // Gerstahn, Roccor, Grebmar, Grimstone (Ring of Law), Loregrain, Incendius, Stilgiss, Fineous, Bael'Gar
         { 276, { 9156, 9034, 9035, 9036, 9037, 9038, 9039, 9040, 9938, 9019 } },
     };
 
@@ -220,6 +233,13 @@ namespace
         return it != s_killGates.end() && it->second.gateEntries.count(entry) > 0;
     }
 
+    // Thunderbrew Lager Keg (Blackrock Depths, Grim Guzzler): a SmartAI goober without a ScriptName; breaking the three of
+    // them brings out Hurley Blackbreath. Only this entry: other SmartGameObjectAI goobers are not clicked.
+    constexpr uint32 GO_THUNDERBREW_KEG = 164911;
+
+    // gossip options a leader picks in one talk at most (menu plus the sub-menus it opens)
+    constexpr uint8 MAX_GOSSIP_STEPS = 5;
+
     // (456-gao) the last boss of the map has no spawn of its own: an NPC summons it when a player comes near. Stormstout Brewery (961):
     // Yan-Zhu (59479) has no creature row; Uncle Gao (59074, -682 1192 167) starts the brewing when a player stands within 30 yd of him
     // above z 160 (boss_yanzhu_the_uncasked.cpp, npc_uncle_gao MoveInLineOfSight) and summons Yan-Zhu in the last stage. The runs ended at
@@ -229,6 +249,19 @@ namespace
     {
         return map == 961 && entry == 59074;
     }
+
+    // (ubrs-rend-wait) Upper Blackrock Spire: area trigger 2026 starts the stadium event (six waves, then Gyth, then Warchief Rend on
+    // foot; boss_rend_blackhand.cpp). Nothing is there to fight for long stretches and Gyth is in no spawn list, so the leader
+    // gave Rend on the balcony up and walked on. It now stays in the arena until Gyth and Rend are dead.
+    constexpr uint32 UBRS_MAP = 229;
+    constexpr uint32 UBRS_STADIUM_TRIGGER = 2026;
+    constexpr uint32 UBRS_DATA_GYTH = 11;          // DATA_GYTH (blackrock_spire.h)
+    constexpr uint32 UBRS_NPC_GYTH = 10339;
+    constexpr uint32 UBRS_NPC_REND = 10429;
+    constexpr uint32 UBRS_REND_SPAWN = 322565;     // the Rend on the balcony
+    constexpr uint32 UBRS_REND_WAIT = 420000;      // safety net (ms): the leader moves on after this whatever happened
+    constexpr float UBRS_HOLD_X = 153.8f, UBRS_HOLD_Y = -419.8f, UBRS_HOLD_Z = 110.5f;   // centre of area trigger 2026
+    constexpr float UBRS_ARENA_RANGE = 45.0f;      // Gyth is summoned about 62 yd away, behind the portcullis
 }
 
 // the last encounter of this dungeon finder entry lies dead in the leader's instance (world thread, while
@@ -338,6 +371,11 @@ static BotLifeEncounterStarter const s_encounterStarters[] =
 {
     { 543, 53822, 17537 },
     { 543, 53823, 17537 },
+    // Upper Blackrock Spire: the Chromatic Elite Guards 10-30 yd from General Drakkisath pull him into the fight. They wait like
+    // Drakkisath himself until Rend and The Beast are dead or skipped: groups took them first and went home without both.
+    { 229, 323163, 10363 },
+    { 229, 323164, 10363 },
+    { 229, 322589, 10363 },
 };
 // (p301f-hakkar-order) spawn ids of bosses that were seen hidden and pacified (they rise on a scripted trigger, e.g. the Avatar of Hakkar);
 // once such a boss is visible and attackable somebody triggered it on purpose and it is taken before the encounter order. Map threads: locked.
@@ -1308,6 +1346,17 @@ BotLifeInstanceSpawn const* BotLifeMgr::PickKillGate(Player* bot, BotLifeInfo co
         return nullptr;
     BotLifeKillGate const& gate = git->second;
 
+    // the gate mobs are still shut in by the encounters before them
+    if (!gate.doneFirst.empty())
+    {
+        InstanceScript* script = bot->GetInstanceScript();
+        if (!script)
+            return nullptr;
+        for (uint32 bossId : gate.doneFirst)
+            if (script->GetBossState(bossId) != DONE)
+                return nullptr;
+    }
+
     // is the sealed boss already open (attackable) or dead? then the gate is passed and the normal flow takes over
     bool bossFound = false;
     for (BotLifeInstanceSpawn const& s : spawns)
@@ -1812,6 +1861,15 @@ static std::vector<AreaTriggerEntry const*> const& ScriptedAreaTriggers(uint32 m
     return it == s_byMap.end() ? s_none : it->second;
 }
 
+// (ubrs-rend-arena) Rend is still to be done: he is not pulled on his balcony, the way to him goes into the arena first
+static bool UbrsStadiumPending(Player* bot, uint32 bossEntry)
+{
+    if (bot->GetMapId() != UBRS_MAP || bossEntry != UBRS_NPC_REND)
+        return false;
+    InstanceScript* script = bot->GetInstanceScript();
+    return script && script->GetBossState(UBRS_DATA_GYTH) != DONE;
+}
+
 bool BotLifeMgr::DungeonLeaderUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 now)
 {
     Player* bot = botAI->GetBot();
@@ -1829,7 +1887,21 @@ bool BotLifeMgr::DungeonLeaderUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 
             {
                 t.areaTriggersFired.insert(at->ID);
                 TC_LOG_INFO("playerbots", "BotLife {}: sets off area trigger {} on map {}", bot->GetName(), at->ID, bot->GetMapId());
-                sScriptMgr->OnAreaTrigger(bot, at, true);
+                bool const handled = sScriptMgr->OnAreaTrigger(bot, at, true);
+                // (ubrs-rend-wait) the script answers true only when Rend is there to start the event
+                if (handled && bot->GetMapId() == UBRS_MAP && at->ID == UBRS_STADIUM_TRIGGER)
+                {
+                    InstanceScript* script = bot->GetInstanceScript();
+                    if (script && script->GetBossState(UBRS_DATA_GYTH) != DONE)
+                    {
+                        t.ubrsRendWaitUntil = now + UBRS_REND_WAIT;
+                        t.dungeonTarget = 0;
+                        t.dungeonEngageSince = 0;
+                        t.hasDest = false;
+                        bot->AttackStop();
+                        TC_LOG_INFO("playerbots", "BotLife {}: map 229 holds in the arena until Gyth and Rend are dead", bot->GetName());
+                    }
+                }
             }
     }
     // (spm-purify) Shado-Pan Monastery: the Residual / Vestige / Fragment of Hatred carry Apparitions (damage taken is set to 0
@@ -2215,6 +2287,54 @@ bool BotLifeMgr::DungeonLeaderUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 
             return true;
         }
     }
+    // (ubrs-rend-wait) stadium event running: no other target until it is over or the time limit has passed. Only the deadline
+    // is kept between updates, the creatures are looked up again every time. Fighting is handled above as usual.
+    if (t.ubrsRendWaitUntil && bot->IsAlive())
+    {
+        InstanceScript* script = bot->GetMapId() == UBRS_MAP ? bot->GetInstanceScript() : nullptr;
+        Creature* gyth = nullptr;
+        Creature* rend = nullptr;   // the summoned one: the Rend on the balcony has a spawn id and is no target
+        if (script)
+        {
+            std::list<Creature*> found;
+            bot->GetCreatureListWithEntryInGrid(found, UBRS_NPC_GYTH, 200.0f);
+            bot->GetCreatureListWithEntryInGrid(found, UBRS_NPC_REND, 200.0f);
+            for (Creature* c : found)
+                if (c->IsAlive() && !c->GetSpawnId())
+                    (c->GetEntry() == UBRS_NPC_GYTH ? gyth : rend) = c;
+        }
+        bool const over = !script || (script->GetBossState(UBRS_DATA_GYTH) == DONE && !rend);
+        if (over || now >= t.ubrsRendWaitUntil)
+        {
+            TC_LOG_INFO("playerbots", "BotLife {}: map {} stadium wait over ({})", bot->GetName(), bot->GetMapId(),
+                over ? "Gyth and Rend are down" : "time limit");
+            if (!over)
+                t.dungeonSkip.insert(UBRS_REND_SPAWN);   // (ubrs-rend-arena) or the leader walks back and waits again
+            t.ubrsRendWaitUntil = 0;
+            t.hasDest = false;
+        }
+        else
+        {
+            t.dungeonEngageSince = 0;
+            t.lastProgressCheck = 0;   // (wait-stall) standing here is no stalled walk
+            if (PartyLeaderWait(bot, t, now))
+                return true;
+            Creature* foe = rend;
+            if (!foe && gyth && (gyth->IsInCombat() || gyth->GetExactDist(UBRS_HOLD_X, UBRS_HOLD_Y, UBRS_HOLD_Z) < UBRS_ARENA_RANGE))
+                foe = gyth;
+            if (foe && bot->IsValidAttackTarget(foe) && EngageUnlistedTarget(botAI, t, foe, now))
+                return true;
+            if (bot->GetExactDist(UBRS_HOLD_X, UBRS_HOLD_Y, UBRS_HOLD_Z) > 8.0f)
+            {
+                if (!t.hasDest || t.destMap != UBRS_MAP || std::fabs(t.destX - UBRS_HOLD_X) > 5.0f || std::fabs(t.destY - UBRS_HOLD_Y) > 5.0f)
+                    SetDest(t, UBRS_MAP, UBRS_HOLD_X, UBRS_HOLD_Y, UBRS_HOLD_Z, 6.0f);
+                Travel(bot, t, now);
+            }
+            else if (bot->isMoving())
+                bot->StopMoving();
+            return true;
+        }
+    }
     // the quests of the dungeon - taken from the NPCs at the entrance, handed in at the end
     if (bot->IsAlive() && !bot->IsInCombat())
     {
@@ -2423,6 +2543,11 @@ bool BotLifeMgr::DungeonLeaderUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 
         return true;
     }
     t.dungeonTargetActive += tickDelta;
+    if (t.dungeonBosses != t.dungeonBossSeen)   // (final-first) time of the last boss kill
+    {
+        t.dungeonBossSeen = t.dungeonBosses;
+        t.dungeonBossSince = now;
+    }
 
     Map* map = bot->GetMap();
     auto spawnsIt = _instanceSpawns.find(map->GetId());
@@ -2565,6 +2690,16 @@ bool BotLifeMgr::DungeonLeaderUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 
                 current = nullptr;
             }
         }
+        // (progress-limit) the 120 s above do not count fights, so a far target on a ledge was followed for 4-7 minutes (Wicked
+        // Grotto). Trash only: still out of reach and nobody fighting long after the pick means it is given up.
+        else if (!current->boss && now - t.dungeonTargetSince > DUNGEON_TARGET_WALLCLOCK && !bot->IsInCombat()
+            && (!creature || !creature->IsInCombat())
+            && bot->GetExactDist(creature ? creature->GetPositionX() : current->x, creature ? creature->GetPositionY() : current->y,
+                creature ? creature->GetPositionZ() : current->z) > 60.0f)
+        {
+            SkipDungeonTarget(bot, t, "no progress");
+            current = nullptr;
+        }
     }
 
     if (!current)
@@ -2633,6 +2768,21 @@ bool BotLifeMgr::DungeonLeaderUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 
         // that really exist first - a spawn of another timeline is not worth the walk
         if (t.dungeonSkip.size() >= 12)
             std::stable_partition(candidates.begin(), candidates.end(), [](auto const& a) { return std::get<2>(a) != nullptr; });
+        // (final-first) a boss is down and no other one for 8 minutes: the last boss of the dungeon goes before all trash, the
+        // party walked past him to far targets and the run ended partial. Only if he is still a candidate (boss order).
+        BotLifeInstanceSpawn const* finalFirst = nullptr;
+        if (t.dungeonBosses && now - t.dungeonBossSince > DUNGEON_FINAL_FIRST)
+        {
+            auto fb = s_finalBoss.find(t.dungeonLfgId);
+            if (fb != s_finalBoss.end())
+                for (auto it = candidates.begin(); it != candidates.end(); ++it)
+                    if (std::get<1>(*it)->boss && std::get<1>(*it)->entry == fb->second)
+                    {
+                        finalFirst = std::get<1>(*it);
+                        std::rotate(candidates.begin(), it, it + 1);
+                        break;
+                    }
+        }
         // nearest one the navmesh can actually reach (floors above / below are close but far away on foot)
         uint32 tried = 0;
         uint32 doorBlocked = 0;   // (door-block)
@@ -2642,6 +2792,12 @@ bool BotLifeMgr::DungeonLeaderUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 
             BotLifeInstanceSpawn const* s = std::get<1>(cand);
             Creature* c = std::get<2>(cand);
             float x = c ? c->GetPositionX() : s->x, y = c ? c->GetPositionY() : s->y, z = c ? c->GetPositionZ() : s->z;
+            if (s->boss && UbrsStadiumPending(bot, s->entry))   // (ubrs-rend-arena)
+            {
+                x = UBRS_HOLD_X;
+                y = UBRS_HOLD_Y;
+                z = UBRS_HOLD_Z;
+            }
             // A creature that stands in lava or slime is no pull target: the path ends in the liquid and the party burns there.
             // Blackrock Depths: the twelve Fireguard Destroyers in the lava lake (x 1000-1160, y -240 to -360) were taken one after the other, about
             // 4,000 bot deaths a day by lava on the live server (22-24 Oct). A boss is still fought.
@@ -2653,7 +2809,9 @@ bool BotLifeMgr::DungeonLeaderUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 
                 t.dungeonTarget = 0;
                 continue;
             }
-            if (++tried > 6)
+            // (grotto-cap) 12, not 6: Wicked Grotto has 8 Vile Larvae on a cut-off island next to each other (324816-324823); the 7th was taken
+            // untested, the party walked 8 minutes round the island to it (target timeout) and the run ended partial before Lord Vyletongue (19-11)
+            if (++tried > 12)
             {
                 // (door-held) once a door has held a target back, the pick that is not tested any more must not lie behind it
                 // either (24-10, Deadmines: the first six were behind the Foundry Door, the seventh was taken untested and the
@@ -2725,6 +2883,8 @@ bool BotLifeMgr::DungeonLeaderUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 
                         bot->GetName(), bot->GetMapId(), s->spawnId, x, y, z, uint32(path.GetPathType()),
                         bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ(), end.x, end.y, end.z, std::sqrt(ex * ex + ey * ey + ez * ez));
             }
+            if (s == finalFirst)
+                continue;   // (final-first) tried early only: no skip, the normal order stays open
             t.dungeonTarget = s->spawnId;
             SkipDungeonTarget(bot, t, "no path");
             t.dungeonTarget = 0;
@@ -2852,6 +3012,36 @@ bool BotLifeMgr::DungeonLeaderUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 
     float tz = creature ? creature->GetPositionZ() : current->z;
     float dist = bot->GetExactDist(tx, ty, tz);
 
+    // (ubrs-rend-arena) the leader can see Rend from the floor and gave him up there (engage timeout), or never came within area
+    // trigger 2026: walk to its centre instead. The area trigger check above starts the event and the stadium wait takes over.
+    if (current->boss && UbrsStadiumPending(bot, current->entry))
+    {
+        if (bot->GetExactDist(UBRS_HOLD_X, UBRS_HOLD_Y, UBRS_HOLD_Z) > 8.0f)
+        {
+            t.dungeonEngageSince = 0;
+            if (!t.hasDest || t.destMap != UBRS_MAP || std::fabs(t.destX - UBRS_HOLD_X) > 5.0f || std::fabs(t.destY - UBRS_HOLD_Y) > 5.0f)
+            {
+                if (LeaderRouteBlocked(bot, t, UBRS_HOLD_X, UBRS_HOLD_Y, UBRS_HOLD_Z, now, true))
+                    return true;
+                SetDest(t, UBRS_MAP, UBRS_HOLD_X, UBRS_HOLD_Y, UBRS_HOLD_Z, 6.0f);
+            }
+            Travel(bot, t, now);
+            if (!t.hasDest)
+                OpenDoorsNear(bot, 45.0f);
+            return true;
+        }
+        // there and no wait running: the trigger was used up without starting it - set it off again
+        t.areaTriggersFired.erase(UBRS_STADIUM_TRIGGER);
+        if (!t.dungeonEngageSince)
+            t.dungeonEngageSince = now;
+        else if (now - t.dungeonEngageSince > DUNGEON_ENGAGE_TIMEOUT)
+        {
+            SkipDungeonTarget(bot, t, "stadium event did not start");
+            t.dungeonTarget = 0;
+        }
+        return true;
+    }
+
     // close by, the line of sight can be blocked by a step or a railing: pull anyway (the chase finds a path)
     if (creature && (dist < 12.0f || (dist < 30.0f && bot->IsWithinLOSInMap(creature))))
     {
@@ -2921,9 +3111,20 @@ namespace
 
         bool operator()(Creature* c) const
         {
-            if (!c->IsAlive() || c->IsInEvadeMode() || (c->GetSpawnId() && listed.count(uint32(c->GetSpawnId())))
-                || t.dungeonDynSkip.count(c->GetGUID()))
+            if (!c->IsAlive() || c->IsInEvadeMode() || (c->GetSpawnId() && listed.count(uint32(c->GetSpawnId()))))
                 return false;
+            // (dynskip-near) a boss that was given up from far away is taken again once the leader stands next to it, three picks
+            // at most. Shado-Pan Monastery: Taran Zhu (hostile from the start, in no spawn list because of his quest flag) was
+            // picked through the walls at 166 yards a few minutes into the run and given up; the skip lasted the whole run, so
+            // the party that later stood 10 yards from him as the last boss found nothing to fight and went home.
+            if (t.dungeonDynSkip.count(c->GetGUID()))
+            {
+                if (!mgr->IsBossEntry(c->GetEntry()) || !bot->IsWithinDistInMap(c, 40.0f))
+                    return false;
+                auto picks = t.dungeonDynPicks.find(c->GetEntry());
+                if (picks != t.dungeonDynPicks.end() && picks->second >= 3)
+                    return false;
+            }
             if (IsHorsemanOutsideHisDungeon(bot, c->GetEntry()))   // (344-horseman)
                 return false;
             // (spm-flight) an add on a scripted flight path (Gu Cloudstrike's Azure Serpent over the abyss east of his platform) is
@@ -3003,6 +3204,7 @@ Creature* BotLifeMgr::PickUnlistedTarget(Player* bot, BotLifeInfo& t, uint32 now
             t.dungeonDynTarget = target->GetGUID();
             t.dungeonDynActive = 0;
             ++t.dungeonDynPicks[target->GetEntry()];
+            t.dungeonDynSkip.erase(target->GetGUID());   // (dynskip-near) a boss taken again from close by gets a full new try
             if (IsBossEntry(target->GetEntry()) || now - t_lastUnlistedLog > 20000 || _debug)
             {
                 t_lastUnlistedLog = now;
@@ -3565,6 +3767,11 @@ bool BotLifeMgr::TryEventGossip(PlayerbotAI* botAI, BotLifeInfo& t, uint32 now)
                     return false;
                 if (clickableDoor(go))
                     return bot->IsWithinDistInMap(go, 150.0f);
+                // the kegs: three of them, not one of the five (as the door objects)
+                if (go->GetEntry() == GO_THUNDERBREW_KEG)
+                    return go->GetGoType() == GAMEOBJECT_TYPE_GOOBER && go->GetGoState() == GO_STATE_READY
+                        && !t.gossipEmpty.count(uint32(go->GetDBTableGUIDLow()) | 0x80000000u)
+                        && bot->IsWithinDistInMap(go, 60.0f) && std::fabs(bot->GetPositionZ() - go->GetPositionZ()) < 12.0f;
                 if (clicksDone)
                     return false;   // (door-objects-unlimited)
                 // (event-objects) an altar (summoning ritual) with a script too: Altar of the Keepers / of Archaedas in Uldaman
@@ -3599,9 +3806,12 @@ bool BotLifeMgr::TryEventGossip(PlayerbotAI* botAI, BotLifeInfo& t, uint32 now)
                 bot->StopMoving();
                 // (bot-door-objects) a door object that does not change on the click is not used up: it waits for the next boss
                 bool const door = best->GetGoType() == GAMEOBJECT_TYPE_DOOR;
+                bool const keg = best->GetEntry() == GO_THUNDERBREW_KEG;
                 GOState const stateBefore = best->GetGoState();
                 uint32 const flagsBefore = best->GetUInt32Value(GAMEOBJECT_FIELD_FLAGS);
-                if (!door)
+                if (keg)
+                    t.gossipEmpty[key] = usedForGood;
+                else if (!door)
                     t.gossipUsed.insert(uint32(best->GetDBTableGUIDLow()) | 0x80000000u);
                 best->Use(bot);
                 if (door)
@@ -3770,9 +3980,10 @@ bool BotLifeMgr::TryEventGossip(PlayerbotAI* botAI, BotLifeInfo& t, uint32 now)
     }
     // 328c-4-chain: as the gossip handler does it for a player (MiscHandler.cpp): the CreatureScript, then the AI
     // (Lord Victor Nefarius and Vaelastrasz start their encounter in the AI), then the DB option. A DB option that opens a
-    // sub-menu is followed, first option each time, at most five levels (Nefarius: 21330 -> 21331 -> 21332 "Please do.";
-    // Vaelastrasz: 6021 -> 21334 "Vaelastrasz, no!!!").
-    for (uint8 level = 0; level < 5; ++level)
+    // sub-menu is followed, first option each time, at most MAX_GOSSIP_STEPS (Nefarius: 21330 -> 21331 -> 21332 "Please do.";
+    // Vaelastrasz: 6021 -> 21334 "Vaelastrasz, no!!!"). A script that answers with a new menu of its own is followed too
+    // (Doom'rel of The Seven, boss_tomb_of_seven.cpp: challenge, then "Continue..." starts the event).
+    for (uint8 step = 0; step < MAX_GOSSIP_STEPS; ++step)
     {
         GossipMenu& current = bot->PlayerTalkClass->GetGossipMenu();
         if (current.GetMenuItems().empty())
@@ -3781,8 +3992,20 @@ bool BotLifeMgr::TryEventGossip(PlayerbotAI* botAI, BotLifeInfo& t, uint32 now)
         uint32 const sender = current.GetMenuItemSender(item);
         uint32 const action = current.GetMenuItemAction(item);
         uint32 const menuId = current.GetMenuId();
+        GossipMenuItem const* picked = current.GetItem(item);
+        std::string const text = picked ? picked->Message : std::string();   // a copy: the script may clear the menu
         if (sScriptMgr->OnGossipSelect(bot, npc, sender, action) || npc->AI()->OnGossipSelect(bot, menuId, item))
-            break;
+        {
+            // closed, or the same menu left standing (CLOSE_GOSSIP_MENU keeps the items): done
+            GossipMenu& next = bot->PlayerTalkClass->GetGossipMenu();
+            if (next.GetMenuItems().empty())
+                break;
+            auto const first = next.GetMenuItems().begin();
+            if (next.GetMenuId() == menuId && first->second.Sender == sender && first->second.OptionType == action
+                && first->second.Message == text)
+                break;
+            continue;
+        }
         bot->OnGossipSelect(npc, item, menuId);   // the DB option: closes the menu or prepares the sub-menu
         if (bot->PlayerTalkClass->GetGossipMenu().GetMenuId() == menuId)
             break;   // no sub-menu came up

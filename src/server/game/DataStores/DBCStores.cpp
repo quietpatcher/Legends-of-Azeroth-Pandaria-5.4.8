@@ -1265,6 +1265,10 @@ CharSectionsEntry const* DBCManager::GetCharSectionEntry(uint8 race, CharSection
 
 uint32 DBCManager::GetPowerIndexByClass(Powers power, uint32 classId)
 {
+    // a creature or vehicle class outside the table, or a bad power, read PowersByClass out of bounds.
+    // No such class means no such power. Unsigned compare: Powers is a signed enum on some compilers.
+    if (classId >= MAX_CLASSES || uint32(power) >= MAX_POWERS)
+        return MAX_POWERS;
     return PowersByClass[classId][power];
 }
 

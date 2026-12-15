@@ -45,6 +45,10 @@ void OutdoorPvPNA::HandleKillImpl(Player* player, Unit* killed)
 
 uint32 OPvPCapturePointNA::GetAliveGuardsCount()
 {
+    // the capture point object is gone while its grid is not loaded, keep the last known count
+    if (!m_capturePoint)
+        return m_GuardsAlive;
+
     uint32 cnt = 0;
     for (std::map<uint32, ObjectGuid>::iterator itr = m_Creatures.begin(); itr != m_Creatures.end(); ++itr)
     {

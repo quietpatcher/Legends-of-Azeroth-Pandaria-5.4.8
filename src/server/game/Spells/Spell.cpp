@@ -7550,8 +7550,8 @@ SpellCastResult Spell::CheckPower()
             return SPELL_FAILED_CASTER_AURASTATE;
         return SPELL_CAST_OK;
     }
-    // Check valid power type
-    if (m_powerType >= MAX_POWERS)
+    // Check valid power type (unsigned: Powers is a signed enum on some compilers, so a negative value passed the old check)
+    if (uint32(m_powerType) >= MAX_POWERS)
     {
         TC_LOG_ERROR("spells", "Spell::CheckPower: Unknown power type '{}'", m_powerType);
         return SPELL_FAILED_UNKNOWN;
@@ -9283,6 +9283,11 @@ void Spell::TriggerGlobalCooldown()
         // gcd modifier auras are applied only to own spells and only players have such mods
         if (m_caster->GetTypeId() == TYPEID_PLAYER)
             m_caster->ToPlayer()->ApplySpellMod(m_spellInfo->Id, SPELLMOD_GLOBAL_COOLDOWN, gcd, this);
+
+        // the mods run after the clamp, so a large negative mod could leave gcd < 0, which
+        // AddGlobalCooldown(uint32) turns into a ~49-day lock on every GCD spell. Floor it at 0.
+        if (gcd < 0)
+            gcd = 0;
     }
 
     // Only players or controlled units have global cooldown

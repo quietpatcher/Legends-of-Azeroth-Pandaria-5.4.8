@@ -1,0 +1,5 @@
+-- Rollback of 2026_12_19_06_world.sql (values read from world on dev before the update).
+DELETE FROM `quest_template_addon` WHERE `ID`='27826';
+DELETE FROM `quest_template_addon` WHERE `ID`='27889';
+REPLACE INTO `quest_template_addon` (`ID`,`MaxLevel`,`AllowableClasses`,`SourceSpellID`,`PrevQuestID`,`NextQuestID`,`ExclusiveGroup`,`RewardMailTemplateID`,`RewardMailDelay`,`RequiredSkillID`,`RequiredSkillPoints`,`RequiredMinRepFaction`,`RequiredMaxRepFaction`,`RequiredMinRepValue`,`RequiredMaxRepValue`,`ProvidedItemCount`,`SpecialFlags`,`ScriptName`) VALUES ('27826','0','0','0','0','27827','0','0','0','0','0','0','0','0','0','1','0','');
+REPLACE INTO `quest_template_addon` (`ID`,`MaxLevel`,`AllowableClasses`,`SourceSpellID`,`PrevQuestID`,`NextQuestID`,`ExclusiveGroup`,`RewardMailTemplateID`,`RewardMailDelay`,`RequiredSkillID`,`RequiredSkillPoints`,`RequiredMinRepFaction`,`RequiredMaxRepFaction`,`RequiredMinRepValue`,`RequiredMaxRepValue`,`ProvidedItemCount`,`SpecialFlags`,`ScriptName`) VALUES ('27889','0','0','0','0','27890','0','0','0','0','0','0','0','0','0','1','0','');

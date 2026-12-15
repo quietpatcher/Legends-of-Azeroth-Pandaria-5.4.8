@@ -277,6 +277,23 @@ void Creature::AddToWorld()
     ///- Register the creature for guid lookup
     if (!IsInWorld())
     {
+        // A second Creature with a GUID that is already in the map's object store would overwrite the
+        // store entry and leave both objects in world. Log the duplicate and refuse to add it.
+        if (Creature* existing = GetMap()->GetCreature(GetGUID()))
+        {
+            TC_LOG_ERROR("entities.creature",
+                "Creature::AddToWorld: creature {} entry {} spawnId {} at ({:.1f} {:.1f} {:.1f}) map {} zone {} "
+                "already exists as entry {} spawnId {} at ({:.1f} {:.1f} {:.1f}), refusing to add the duplicate",
+                GetGUID().ToString(), GetEntry(), m_spawnId, GetPositionX(), GetPositionY(),
+                GetPositionZ(), GetMapId(), GetZoneId(), existing->GetEntry(), existing->GetDBTableGUIDLow(),
+                existing->GetPositionX(), existing->GetPositionY(), existing->GetPositionZ());
+            // The refused copy stays in the grid until it unloads; drop its never installed vehicle kit so
+            // that its deletion cannot trip the Vehicle::~Vehicle status assert.
+            if (IsVehicle())
+                RemoveVehicleKit(true);
+            return;
+        }
+
         GetMap()->GetObjectsStore().Insert<Creature>(GetGUID(), this);
         if (m_spawnId)
             GetMap()->GetCreatureBySpawnIdStore().insert(std::make_pair(m_spawnId, this));
@@ -1464,7 +1481,10 @@ bool Creature::LoadCreatureFromDB(uint32 guid, Map* map, bool addToMap)
     m_spawnId = guid;
     if (map->GetInstanceId() == 0)
     {
-        if (map->GetCreature(ObjectGuid(HighGuid::Unit, data->id, guid)))
+        // Look the continent spawn up by spawnId. A GUID lookup with HighGuid::Unit missed vehicle creatures
+        // (CreateFromProto gives them HighGuid::Vehicle), so a patrolling vehicle that had walked out of its
+        // spawn grid was loaded a second time when that grid reloaded.
+        if (map->GetCreatureBySpawnIdStore().count(guid))
             return false;
     }
     else

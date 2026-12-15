@@ -2156,7 +2156,10 @@ void LFGMgr::FinishDungeon(ObjectGuid gguid, uint32 dungeonId, Map* map)
             player->UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_COMPLETE_SPECIFIC_SCENARIO, scenarioId);
         }
 
-        if (!dungeon || (dungeon->type != LFG_TYPE_RANDOM && !dungeon->seasonal && dungeon->difficulty != RAID_DIFFICULTY_25MAN_LFR))
+        // A specific (non-random) queue still gets the Dungeon Finder reward when lfg_dungeon_rewards has a row for that exact dungeon id
+        bool const hasOwnReward = dungeon && dungeon->type != LFG_TYPE_RANDOM && RewardMapStore.find(dungeon->id & 0x00FFFFFF) != RewardMapStore.end();
+
+        if (!dungeon || (dungeon->type != LFG_TYPE_RANDOM && !dungeon->seasonal && dungeon->difficulty != RAID_DIFFICULTY_25MAN_LFR && !hasOwnReward))
         {
             if (dungeon)
             {
@@ -2662,6 +2665,16 @@ void LFGMgr::RemoveGroupData(ObjectGuid group)
         TC_LOG_DEBUG("lfg", "LFGMgr::RemoveGroupData: group not found [" "{}" "]", group.GetRawValue());
         return;
     }
+
+    // A group disbanded while QUEUED must leave the QueueManager too. Otherwise its queuer outlives the
+    // members' queue data removed below, and the next QueueManager::UpdateQueueTimers reads queue data
+    // the members no longer have. Same effect as LeaveLfg's QUEUED branch; Disband does not call
+    // OnRemoveMember. Must run before the players are removed: GetQueueManager(group) picks the manager
+    // by a member's team. PROPOSAL is left alone on purpose, the proposal owns its queuers.
+    if (auto queues = GetGroupQueues(group))
+        for (auto&& itr : *queues)
+            if (GetState(group, itr.first) == LFG_STATE_QUEUED)
+                GetQueueManager(group).RemoveFromQueue(Queuer{ group, itr.first });
 
     // Make copy because I want RemovePlayerFromGroup for logging
     LfgGuidSet players = it->second.GetPlayers();

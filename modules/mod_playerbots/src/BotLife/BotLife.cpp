@@ -37,6 +37,7 @@ void BotLifeSetLfgGroupWing(Group const* group, uint32 dungeonId);   // (wing-ar
 #include "LootMgr.h"
 #include "Map.h"
 #include "MotionMaster.h"
+#include "ChaseMovementGenerator.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "PathGenerator.h"
@@ -161,6 +162,9 @@ namespace
 enum
 {
     QUEST_DK_RUNEFORGING        = 12842,
+    QUEST_POWERING_OUR_DEFENSES = 8490,   // Eversong Woods, Infused Crystal
+    NPC_INFUSED_CRYSTAL         = 16364,
+    NPC_ENRAGED_WRAITH_8490     = 17086,
     NPC_UNWORTHY_INITIATE       = 29519,
     GO_ACHERUS_RUNEFORGE        = 190557,
     SPELL_RUNEFORGING_CREDIT    = 54586,
@@ -3202,8 +3206,15 @@ bool BotLifeMgr::UpdateBot(PlayerbotAI* botAI, uint32 /*elapsed*/)
         CombatPotion(bot, t, now);
         if (!group && CombatSelfHeal(bot, t, now))
             return true;
-        // attacked while traveling: stop the old travel order so the bot fights instead of dragging the mob along
-        if (now - t.lastCombat > 3000 && t.lastMoveOrder && now - t.lastMoveOrder < 8000 && bot->isMoving())
+        // attacked while traveling: stop the old travel order so the bot fights instead of dragging the mob along.
+        // Not the chase toward its own victim: that is the attack order itself. Stopping it made the bot halt for a tick
+        // at the moment the fight began, some fifteen yards from its target, before "reach melee" started the chase again.
+        bool chasesVictim = false;
+        if (Unit const* victim = bot->GetVictim())
+            if (bot->GetMotionMaster()->GetCurrentMovementGeneratorType() == CHASE_MOTION_TYPE)
+                if (ChaseMovementGenerator const* chase = dynamic_cast<ChaseMovementGenerator const*>(bot->GetMotionMaster()->GetCurrentMovementGenerator()))
+                    chasesVictim = chase->GetTarget() == victim;
+        if (now - t.lastCombat > 3000 && t.lastMoveOrder && now - t.lastMoveOrder < 8000 && bot->isMoving() && !chasesVictim)
             bot->StopMoving();
         t.lastCombat = now;
         t.targetWaitSince = 0;
@@ -6228,7 +6239,9 @@ uint32 BotLifeMgr::AcceptQuests(Player* bot, Creature* npc, BotLifeInfo& t, uint
     // some quest givers are EscortAI NPCs whose OnQuestAccept starts the escort right away; EscortAI::Start()
     // refuses (logs "attempts to Start while in combat") if the NPC is already fighting something else (e.g. npc_kayra_longmane,
     // Zangarmarsh), silently leaving the quest accepted but never progressing. Skip the whole visit and try again later.
-    if (npc->IsInCombat())
+    // An NPC without the quest giver flag offers nothing to a player either (EscortAI::Start() clears the npc flags
+    // for as long as the escort runs): a bot must not take the quest of an escort that is already under way.
+    if (npc->IsInCombat() || !npc->HasFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_QUESTGIVER))
         return 0;
     uint32 accepted = 0, skipped = 0;
     // (a second round after a skipped quest: what it kept closed may be offered by the same NPC)
@@ -7140,6 +7153,61 @@ bool BotLifeMgr::EngageQuestCreature(PlayerbotAI* botAI, BotLifeInfo& t, uint32 
     for (VehicleQuest const& q : VehicleQuests())
         if (q.mount && q.questId == quest->GetQuestId())
             return false;
+
+    // Powering our Defenses (8490): standing within 10 yards of the Infused Crystal starts two waves of Enraged Wraiths
+    // that attack it (198 hp, script npc_infused_crystal); the quest fails when it dies. The player pulls the wraiths
+    // off it: fight them (the ones near the crystal first), never leave it, and wait out the 60 seconds next to it.
+    if (quest->GetQuestId() == QUEST_POWERING_OUR_DEFENSES)
+    {
+        bool openKill = false;
+        for (QuestObjective const& obj : quest->GetObjectives())
+            if (obj.Type == QUEST_OBJECTIVE_MONSTER && !bot->IsQuestObjectiveComplete(quest, obj))
+                openKill = true;
+        Creature* crystal = openKill ? bot->FindNearestCreature(NPC_INFUSED_CRYSTAL, 40.0f, true) : nullptr;
+        if (crystal)
+        {
+            Creature* wraith = nullptr;
+            float bestDist = 0.0f;
+            std::list<Creature*> wraiths;
+            crystal->GetCreatureListWithEntryInGrid(wraiths, NPC_ENRAGED_WRAITH_8490, 25.0f);
+            for (Creature* w : wraiths)
+            {
+                if (!w->IsAlive() || !bot->IsValidAttackTarget(w))
+                    continue;
+                float const d = w->GetExactDist(crystal);
+                if (!wraith || d < bestDist)
+                {
+                    wraith = w;
+                    bestDist = d;
+                }
+            }
+            if (wraith)
+            {
+                Creature* cur = t.questTarget.IsEmpty() ? nullptr : ObjectAccessor::GetCreature(*bot, t.questTarget);
+                if (!cur || !cur->IsAlive() || cur->GetEntry() != NPC_ENRAGED_WRAITH_8490)
+                {
+                    t.questTarget = wraith->GetGUID();
+                    t.questTargetSince = now;
+                    Count(BLC_QUEST_ENGAGE);
+                }
+            }
+            else if (!bot->IsInCombat())
+            {
+                // no wraith up: stay within 10 yards of the crystal (the next wave and the timer need us there)
+                if (bot->GetExactDist(crystal) > 7.0f)
+                {
+                    if (!bot->isMoving() || now - t.lastMoveOrder > 3000)
+                    {
+                        bot->GetMotionMaster()->MovePoint(0, crystal->GetPositionX(), crystal->GetPositionY(), crystal->GetPositionZ(), true);
+                        t.lastMoveOrder = now;
+                    }
+                }
+                else
+                    bot->StopMoving();
+                return true;
+            }
+        }
+    }
 
     Creature* target = t.questTarget.IsEmpty() ? nullptr : ObjectAccessor::GetCreature(*bot, t.questTarget);
     if (target && (!target->IsAlive() || target->IsInEvadeMode() || (target->HasLootRecipient() && !target->IsTappedBy(bot))))
@@ -8175,6 +8243,25 @@ bool BotLifeMgr::InteractQuestCreature(PlayerbotAI* botAI, BotLifeInfo& t, uint3
             {
                 if (target->IsInCombat())
                     return false;   // EngageQuestCreature: what attacks it
+                // The escort is over and will not credit this bot: the giver of the quest stands still and offers it
+                // again while the quest is still incomplete. It has to hold for a while, as some scripts keep the flag
+                // and set off (or pause) only after a delay. Abandoned without skipQuests, so it can be taken again.
+                if (target->HasFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_QUESTGIVER) && !target->isMoving()
+                    && target->hasQuest(t.questId) && bot->GetQuestStatus(t.questId) == QUEST_STATUS_INCOMPLETE)
+                {
+                    if (!t.escortStillSince || now - t.escortStillSeen > 10000)
+                        t.escortStillSince = now;
+                    t.escortStillSeen = now;
+                    if (now - t.escortStillSince >= 60000)
+                    {
+                        t.escortStillSince = 0;
+                        AbandonQuest(bot, t, t.questId, "escort gone", false);
+                        SetState(bot, t, BotLifeState::IDLE, now, 0);
+                        return true;
+                    }
+                }
+                else
+                    t.escortStillSince = 0;
                 t.interactUntil = now + 1500;
                 Count(BLC_QUEST_ENGAGE);
                 return true;

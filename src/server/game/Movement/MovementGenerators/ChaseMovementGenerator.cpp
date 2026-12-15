@@ -132,6 +132,12 @@ bool ChaseMovementGenerator::Update(Unit* owner, uint32 diff)
     // to-do #64: two NPCs fighting each other do not keep stepping apart (both at run speed)
     bool const npcDuel = mutualChase && owner->GetTypeId() == TYPEID_UNIT && target->GetTypeId() == TYPEID_UNIT
         && !owner->IsControlledByPlayer() && !target->IsControlledByPlayer();
+    // A bot and the creature it fights chase each other with the same narrow distance band. When they met too close both
+    // stepped back at the same time, each to the right distance from where the other stood, so they were too far apart
+    // afterwards, both stepped in again, and so on for the rest of the fight: the bot hopped back and forth under a yard
+    // every half second. The bot keeps its place; the creature makes the correction, as it does against a player.
+    bool const botHolds = mutualChase && target->GetTypeId() == TYPEID_UNIT && owner->GetTypeId() == TYPEID_PLAYER
+        && owner->ToPlayer()->GetSession() && owner->ToPlayer()->GetSession()->IsBot();
 
     // periodically check if we're already in the expected range...
     _rangeCheckTimer.Update(diff);
@@ -179,7 +185,7 @@ bool ChaseMovementGenerator::Update(Unit* owner, uint32 diff)
     {
         _lastTargetPosition = target->GetPosition();
         _mutualChase = mutualChase;
-        if (owner->HasUnitState(UNIT_STATE_CHASE_MOVE) || !PositionOkay(owner, target, npcDuel ? Optional<float>() : Optional<float>(minRange), maxRange, angle))
+        if (owner->HasUnitState(UNIT_STATE_CHASE_MOVE) || !PositionOkay(owner, target, (npcDuel || botHolds) ? Optional<float>() : Optional<float>(minRange), maxRange, angle))
         {
             Creature* const cOwner = owner->ToCreature();
             // can we get to the target?

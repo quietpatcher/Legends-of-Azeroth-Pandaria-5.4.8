@@ -36,10 +36,54 @@ class instance_dire_maul : public InstanceMapScript
             instance_dire_maul_InstanceMapScript(Map* map) : InstanceScript(map) { }
 
             ObjectGuid conservatoryDoorGUID;
+            ObjectGuid tortheldrinGUID;
+            bool immolTharDead;
 
             void Initialize() override
             {
                 conservatoryDoorGUID = ObjectGuid::Empty;
+                tortheldrinGUID = ObjectGuid::Empty;
+                immolTharDead = false;
+            }
+
+            // Prince Tortheldrin is friendly until Immol'thar dies, then he turns hostile
+            void OnCreatureCreate(Creature* creature) override
+            {
+                if (creature->GetEntry() != NPC_PRINCE_TORTHELDRIN)
+                    return;
+
+                tortheldrinGUID = creature->GetGUID();
+                if (immolTharDead)
+                    creature->SetFaction(FACTION_TORTHELDRIN_HOSTILE);
+            }
+
+            void OnUnitDeath(Unit* unit) override
+            {
+                if (unit->GetEntry() != NPC_IMMOLTHAR || unit->GetTypeId() != TYPEID_UNIT)
+                    return;
+
+                immolTharDead = true;
+                if (Creature* tortheldrin = instance->GetCreature(tortheldrinGUID))
+                    tortheldrin->SetFaction(FACTION_TORTHELDRIN_HOSTILE);
+                SaveToDB();
+            }
+
+            std::string GetSaveData() override
+            {
+                return immolTharDead ? "D M 1" : "D M 0";
+            }
+
+            void Load(char const* data) override
+            {
+                if (!data)
+                    return;
+
+                char d = 0, m = 0;
+                uint32 dead = 0;
+                std::istringstream stream(data);
+                stream >> d >> m >> dead;
+                if (d == 'D' && m == 'M')
+                    immolTharDead = dead != 0;
             }
 
             void OnGameObjectCreate(GameObject* go) override

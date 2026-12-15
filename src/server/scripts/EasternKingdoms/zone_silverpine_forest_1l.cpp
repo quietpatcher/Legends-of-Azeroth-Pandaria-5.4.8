@@ -944,7 +944,6 @@ struct npc_silverpine_orc_sea_pup : public ScriptedAI
     }
 
 private:
-    // GetReqKillOrCastCurrentCount only counts for quests with item objectives here
     static uint32 GetCollectedCrates(Player* player)
     {
         Quest const* quest = sObjectMgr->GetQuestTemplate(QUEST_STEEL_THUNDER);

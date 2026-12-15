@@ -33,7 +33,14 @@ const Position ironbarkPath[4]
 
 enum eCreatures
 {
-    NPC_OLD_IRONBARK = 11491,
+    NPC_OLD_IRONBARK       = 11491,
+    NPC_PRINCE_TORTHELDRIN = 11486,
+    NPC_IMMOLTHAR          = 11496,
+};
+
+enum eFactions
+{
+    FACTION_TORTHELDRIN_HOSTILE = 14,
 };
 
 enum eGameObjects

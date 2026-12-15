@@ -277,7 +277,7 @@ class boss_raigonn : public CreatureScript
                                     weakSpot->EnterVehicle(me, 0);
 
                                     if (instance)
-                                        instance->SetData64(NPC_WEAK_SPOT, weakSpot->GetGUID());
+                                        instance->SetGuidData(NPC_WEAK_SPOT, weakSpot->GetGUID());
                                 }
                             }
                             break;

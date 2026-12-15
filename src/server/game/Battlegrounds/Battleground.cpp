@@ -352,20 +352,19 @@ void Battleground::UpdateDumpenning(uint32 diff)
 
         ++m_DampeningCounter;
 
-        for (auto&& team : m_arenaTeams)
+        // iterate the arena's players, not m_arenaTeams: a skirmish has no ArenaTeam (only rated matches
+        // set them), so `*team` dereferenced null once a skirmish lasted past the dampening delay
+        for (auto const& itr : GetPlayers())
         {
-            for (auto&& it : *team)
+            Player* player = ObjectAccessor::FindPlayer(itr.first);
+            if (player && player->GetMap() == GetBgMap())
             {
-                Player* player = ObjectAccessor::FindPlayer(it->Guid);
-                if (player && player->GetMap() == GetBgMap())
-                {
-                    ApplyDampening(player, m_DampeningCounter);
-                    if (Pet* pet = player->GetPet())
-                        ApplyDampening(pet, m_DampeningCounter);
-                    for (auto&& summon : player->GetSummons())
-                        if (summon->IsGuardian())
-                            ApplyDampening(summon, m_DampeningCounter);
-                }
+                ApplyDampening(player, m_DampeningCounter);
+                if (Pet* pet = player->GetPet())
+                    ApplyDampening(pet, m_DampeningCounter);
+                for (auto&& summon : player->GetSummons())
+                    if (summon->IsGuardian())
+                        ApplyDampening(summon, m_DampeningCounter);
             }
         }
     }
