@@ -6,7 +6,8 @@
 --   and the hand-in dialogue of Raggaran has no emote.
 -- Retail behaviour (Wowhead quest 25189 and its comments, the sniffed broadcast texts): accepting makes Tekla say 39456 and
 --   walk slowly (walk speed 1.4) to Raggaran; she attacks what comes near her; when she gets too far behind or the player runs
---   too far ahead the escort fails and she goes back to the hut, where she is back after about 300 seconds (spawn time 300);
+--   too far ahead the escort fails and she goes back to the hut, where she is back after about 300 seconds (spawn time 300).
+--   This distance failure is not reproduced by this update, see "Change" below;
 --   at the second stretch of water she says 39452 and casts Water Walking (73887) on herself and the player; in the last third
 --   she says 39457, yells 39458, casts Air Spirit's Boon (73889) and says 39459; at Raggaran she says 39454 and Raggaran answers
 --   39455; the quest is complete when she arrives.
@@ -23,8 +24,9 @@
 --   * smart_scripts for the two Tekla spawns (a spawn script each, because 253749 stands in the hut and 253489 stands on the
 --     road at 392 -4081, where a route that starts in the hut would first send her 170 yards back): on accepting 25189 she
 --     stands up from her kneeling pose, loses the quest giver flag (one escort per spawn at a time), says text 1 and starts the
---     walk with the standard SmartAI escort (quest 25189, reaction aggressive, despawn 9 s after arrival, escort fails when the
---     player is more than 60 yards away). Texts 2 to 6 and the two spells follow the route points below; Raggaran's line is
+--     walk with the standard SmartAI escort (quest 25189, reaction aggressive, despawn 9 s after arrival). The quest fails only
+--     when Tekla dies during the walk; the distance check of the core never fails the escort, so the player can run ahead.
+--     Texts 2 to 6 and the two spells follow the route points below; Raggaran's line is
 --     spoken by Raggaran himself after Tekla's last text.
 --   * waypoints 393250 (12 points from the hut) and 393251 (8 points for the spawn on the road): the route of the Wowhead
 --     sightings (562 -4103, 492 -4092, 388 -4082, 313 -4114, 205 -4156, 59 -4210, Raggaran) with extra points about every 50

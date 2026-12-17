@@ -286,12 +286,15 @@ public:
             return false;
         }
 
-        for (auto phase : chr->GetPhases())
-            creature->SetPhased(phase, false, true);
-
         creature->SaveToDB(map->GetId(), (1 << map->GetSpawnMode()), chr->GetPhaseMgr().GetPhaseMaskForSpawn());
 
         uint32 db_guid = creature->GetDBTableGUIDLow();
+
+        // Load into a new object: reusing this one changes its GUID while the addon auras
+        // applied by Create() stay registered under the old one (assert when they expire).
+        creature->CleanupsBeforeDelete();
+        delete creature;
+        creature = new Creature();
 
         // To call _LoadGoods(); _LoadQuests(); CreateTrainerSpells();
         if (!creature->LoadCreatureFromDB(db_guid, map))
@@ -299,6 +302,10 @@ public:
             delete creature;
             return false;
         }
+
+        // Phases are not stored by SaveToDB, so apply them to the new object as well.
+        for (auto phase : chr->GetPhases())
+            creature->SetPhased(phase, true, true);
 
         sObjectMgr->AddCreatureToGrid(db_guid, sObjectMgr->GetCreatureData(db_guid));
         return true;

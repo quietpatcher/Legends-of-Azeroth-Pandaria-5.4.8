@@ -273,6 +273,8 @@ class TC_GAME_API ConditionMgr
         static ConditionMgr* instance();
 
         void LoadConditions(bool isReload = false);
+        // true if an aura condition of a phase_area row asks for this spell
+        bool IsPhaseAreaAura(uint32 spellId) const { return PhaseAreaAuras.count(spellId) != 0; }
         bool isConditionTypeValid(Condition* cond) const;
 
         uint32 GetSearcherTypeMaskForConditionList(ConditionContainer const& conditions) const;
@@ -322,6 +324,7 @@ class TC_GAME_API ConditionMgr
         bool AddToSpellImplicitTargetConditions(Condition* cond) const;
         bool AddToSpellImplicitTargetConditions(Condition* cond, SpellInfo* spellInfo) const;
         bool addToPhases(Condition* cond);
+        void CollectPhaseAreaAuras(ConditionContainer const& conditions, std::unordered_set<uint32>& visitedReferences);
         bool IsObjectMeetToConditionList(ConditionSourceInfo& sourceInfo, ConditionContainer const& conditions) const;
 
         void Clean(); // free up resources
@@ -329,6 +332,7 @@ class TC_GAME_API ConditionMgr
 
         ConditionEntriesByTypeArray     ConditionStore;
         ConditionReferenceContainer     ConditionReferenceStore;
+        std::unordered_set<uint32>      PhaseAreaAuras;
         ConditionEntriesByCreatureIdMap VehicleSpellConditionStore;
         ConditionEntriesByCreatureIdMap SpellClickEventConditionStore;
         ConditionEntriesByCreatureIdMap NpcVendorConditionContainerStore;

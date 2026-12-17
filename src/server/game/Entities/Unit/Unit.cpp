@@ -3966,6 +3966,10 @@ void Unit::_ApplyAura(AuraApplication * aurApp, uint32 effMask)
 {
     Aura* aura = aurApp->GetBase();
 
+    if (Player* player = ToPlayer())
+        if (sConditionMgr->IsPhaseAreaAura(aura->GetId()))
+            player->SetPhaseAreaOutdated();
+
     _RemoveNoStackAurasDueToAura(aura);
 
     if (aurApp->GetRemoveMode())
@@ -4018,6 +4022,10 @@ void Unit::_UnapplyAura(AuraApplicationMap::iterator &i, AuraRemoveMode removeMo
 
     // Remove all pointers from lists here to prevent possible pointer invalidation on spellcast/auraapply/auraremove
     m_appliedAuras.erase(i);
+
+    if (Player* player = ToPlayer())
+        if (sConditionMgr->IsPhaseAreaAura(aura->GetId()))
+            player->SetPhaseAreaOutdated();
 
     for (auto&& auras : m_procAuras)
     {
@@ -12546,6 +12554,9 @@ void Unit::SetSpeed(UnitMoveType mtype, float rate, bool forced)
 
 void Unit::setDeathState(DeathState s)
 {
+    // Death state needs to be updated before RemoveAllAurasOnDeath() is called, to prevent entering combat
+    m_deathState = s;
+
     if (s != ALIVE && s != JUST_RESPAWNED)
     {
         
@@ -12602,8 +12613,6 @@ void Unit::setDeathState(DeathState s)
         RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_SKINNABLE); // clear skinnable for creature and player (at battleground)
     else if (s == ALIVE)
         ClearComboPointHolders();
-
-    m_deathState = s;
 }
 
 /*########################################
@@ -13895,11 +13904,6 @@ void Unit::CleanupBeforeRemoveFromMap(bool finalCleanup)
 
     if (IsInWorld())
         RemoveFromWorld();
-    // A vehicle that never entered the world (for example a duplicate refused by Creature::AddToWorld)
-    // still owns a kit that RemoveFromWorld never uninstalled; deleting it would trip
-    // ASSERT(_status == STATUS_UNINSTALLING) in Vehicle::~Vehicle. Uninstall it here.
-    else if (IsVehicle())
-        RemoveVehicleKit(true);
 
     ASSERT(GetGUID());
 
@@ -18248,19 +18252,11 @@ bool Unit::HandleSpellClick(Unit* clicker, int8 seatId)
     {
         //! First check simple relations from clicker to clickee
         if (!itr->second.IsFitToRequirements(clicker, this))
-        {
-            if (seatId > -1)
-                TC_LOG_INFO("entities.vehicle", "[T442] HandleSpellClick skip (requirements) clickee {} clicker {} spell {} seat {}", GetEntry(), clicker->GetEntry(), itr->second.spellId, (int32)seatId);
             continue;
-        }
 
         //! Check database conditions
         if (!sConditionMgr->IsObjectMeetingSpellClickConditions(spellClickEntry, itr->second.spellId, clicker, this))        
-        {
-            if (seatId > -1)
-                TC_LOG_INFO("entities.vehicle", "[T442] HandleSpellClick skip (conditions) clickee {} clicker {} spell {} seat {}", GetEntry(), clicker->GetEntry(), itr->second.spellId, (int32)seatId);
             continue;
-        }
 
         Unit* caster = (itr->second.castFlags & NPC_CLICK_CAST_CASTER_CLICKER) ? clicker : this;
         Unit* target = (itr->second.castFlags & NPC_CLICK_CAST_TARGET_CLICKER) ? clicker : this;
@@ -18333,12 +18329,7 @@ void Unit::_EnterVehicle(Vehicle* vehicle, int8 seatId, AuraApplication const* a
     ASSERT(aurApp);
 
     if (!IsAlive() || GetVehicleKit() == vehicle || vehicle->GetBase()->IsOnVehicle(this))
-    {
-        if (GetTypeId() == TYPEID_UNIT)
-            TC_LOG_INFO("entities.vehicle", "[T442] _EnterVehicle early return: unit {} alive {} ownKit {} alreadyOn {} vehicle {} seat {}", GetEntry(), IsAlive(),
-                GetVehicleKit() == vehicle, vehicle->GetBase()->IsOnVehicle(this), vehicle->GetBase()->GetEntry(), (int32)seatId);
         return;
-    }
 
     if (m_vehicle)
     {
@@ -18356,11 +18347,7 @@ void Unit::_EnterVehicle(Vehicle* vehicle, int8 seatId, AuraApplication const* a
     }
 
     if (aurApp && aurApp->GetRemoveMode())
-    {
-        if (GetTypeId() == TYPEID_UNIT)
-            TC_LOG_INFO("entities.vehicle", "[T442] _EnterVehicle aura removing: unit {} vehicle {} seat {}", GetEntry(), vehicle->GetBase()->GetEntry(), (int32)seatId);
         return;
-    }
 
     if (Player* player = ToPlayer())
     {
@@ -18391,9 +18378,7 @@ void Unit::_EnterVehicle(Vehicle* vehicle, int8 seatId, AuraApplication const* a
     }
 
     ASSERT(!m_vehicle);
-    bool t442Added = vehicle->AddPassenger(this, seatId);
-    if (!t442Added && GetTypeId() == TYPEID_UNIT)
-        TC_LOG_INFO("entities.vehicle", "[T442] _EnterVehicle AddPassenger returned false: unit {} vehicle {} seat {}", GetEntry(), vehicle->GetBase()->GetEntry(), (int32)seatId);
+    vehicle->AddPassenger(this, seatId);
 }
 
 void Unit::ChangeSeat(int8 seatId, bool next)

@@ -110,7 +110,6 @@ set(scripts_STAT_SRCS
   EasternKingdoms/ZulGurub/zulgurub.h
   EasternKingdoms/zone_wetlands.cpp
   EasternKingdoms/zone_arathi_highlands.cpp
-  EasternKingdoms/zone_badlands_stories.cpp
   EasternKingdoms/Gnomeregan/instance_gnomeregan.cpp
   EasternKingdoms/Gnomeregan/gnomeregan.cpp
   EasternKingdoms/Gnomeregan/gnomeregan.h
@@ -120,11 +119,7 @@ set(scripts_STAT_SRCS
   EasternKingdoms/ScarletEnclave/chapter5.cpp
   EasternKingdoms/ScarletEnclave/chapter1.cpp
   EasternKingdoms/ScarletEnclave/zone_the_scarlet_enclave.cpp
-  EasternKingdoms/zone_badlands_fuselight.cpp
   EasternKingdoms/zone_eastern_plaguelands.cpp
-  EasternKingdoms/zone_badlands_titans.cpp
-  EasternKingdoms/zone_badlands_companions.cpp
-  EasternKingdoms/zone_badlands_rhea.cpp
   EasternKingdoms/Stratholme/boss_baroness_anastari.cpp
   EasternKingdoms/Stratholme/boss_nerubenkan.cpp
   EasternKingdoms/Stratholme/instance_stratholme.cpp

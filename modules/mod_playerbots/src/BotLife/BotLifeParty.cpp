@@ -311,8 +311,6 @@ bool BotLifeMgr::MaintainInstanceParty(Group* group, BotLifeParty& party, Player
     PlayerbotAI* leaderAI = GET_PLAYERBOT_AI(leader);
     // the last encounter of this dungeon finder entry is down - that is the clear (maps with several
     // wings counted the other wings' bosses too); the dungeon's quests are handed in first (up to three minutes)
-    if (leaderAI)
-        leaderAI->life.dungeonLfgId = d.id;   // (final-first) read by the leader on the map thread
     bool const finalDown = leaderAI && leader->GetMapId() == d.map && BotLifeFinalBossDown(leader, d.id);
     if (finalDown && !leaderAI->life.dungeonDone && !leader->IsInCombat())
     {
@@ -1081,8 +1079,6 @@ static float RealPlayerDist(Player* bot, Player* member, BotLifeInfo& t, uint32 
     float const air = bot->GetExactDist(member);
     if (air > 60.0f)
         return air;   // far anyway, no path needed
-    if (air <= 20.0f)
-        return air;   // close by: the mmap path can detour around brambles and ledges (Razorfen Kraul 15-11: 28 yd of path with the player 10 yd away)
     if (t.realPathGuid == member->GetGUID() && t.realPathAt && now - t.realPathAt < 2000)
         return std::max(air, t.realPathDist);
     float result = air;
@@ -1090,15 +1086,23 @@ static float RealPlayerDist(Player* bot, Player* member, BotLifeInfo& t, uint32 
     path.CalculatePath(member->GetPositionX(), member->GetPositionY(), member->GetPositionZ(), false);
     if (!(path.GetPathType() & (PATHFIND_NOPATH | PATHFIND_INCOMPLETE)))
     {
-        float len = 0.0f;
-        G3D::Vector3 const* prev = nullptr;
-        for (G3D::Vector3 const& pt : path.GetPath())
+        // close by: the mmap path can detour around brambles and ledges (Razorfen Kraul 15-11: 28 yd of path with the player
+        // 10 yd away), so the path length counts only from 20 yd
+        if (air > 20.0f)
         {
-            if (prev)
-                len += (pt - *prev).length();
-            prev = &pt;
+            float len = 0.0f;
+            G3D::Vector3 const* prev = nullptr;
+            for (G3D::Vector3 const& pt : path.GetPath())
+            {
+                if (prev)
+                    len += (pt - *prev).length();
+                prev = &pt;
+            }
+            result = std::max(air, len);
         }
-        result = std::max(air, len);
+        // (smart-lever) behind a closed door he is not within reach, however close: the lead holds (> 25 yd)
+        if (sBotLife->ClosedDoorBetween(bot, path))
+            result = std::max(result, 26.0f);
     }
     t.realPathGuid = member->GetGUID();
     t.realPathAt = now;
@@ -1179,7 +1183,8 @@ bool BotLifeMgr::PartyLeaderWait(Player* bot, BotLifeInfo& t, uint32 now)
                 {
                     PathGenerator path(bot);
                     path.CalculatePath(farPlayer->GetPositionX(), farPlayer->GetPositionY(), farPlayer->GetPositionZ(), false);
-                    if (path.GetPathType() & (PATHFIND_NOPATH | PATHFIND_INCOMPLETE))
+                    // (smart-lever) never back through a closed door: the bot has no collision, the player has
+                    if ((path.GetPathType() & (PATHFIND_NOPATH | PATHFIND_INCOMPLETE)) || ClosedDoorBetween(bot, path))
                         t.realWalkBack = false;
                     else
                     {

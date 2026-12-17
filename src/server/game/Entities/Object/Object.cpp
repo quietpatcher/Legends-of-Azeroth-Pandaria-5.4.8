@@ -3585,64 +3585,79 @@ void WorldObject::RebuildWorldMapAreaSwaps()
                             _worldMapSwaps.insert(worldMapAreaId);
 }
 
+std::set<uint32> WorldObject::GetGrantedPhases()
+{
+    std::set<uint32> granted;
+
+    // only players get phases from phase_area
+    if (GetTypeId() == TYPEID_PLAYER)
+    {
+        // zone is evaluated before area: for an id listed by both, the area decides
+        std::map<uint32, bool> areaPhases;
+        uint32 const zoneAndArea[] = { GetZoneId(), GetAreaId() };
+        for (uint32 area : zoneAndArea)
+            if (std::vector<PhaseInfoStruct> const* phases = sObjectMgr->GetPhasesForArea(area))
+                for (PhaseInfoStruct const& phase : *phases)
+                    areaPhases[phase.id] = sConditionMgr->IsObjectMeetToConditions(this, phase.Conditions);
+
+        for (auto const& areaPhase : areaPhases)
+            if (areaPhase.second)
+                granted.insert(areaPhase.first);
+    }
+
+    if (Unit* unit = ToUnit())
+    {
+        for (AuraEffect const* effect : unit->GetAuraEffectsByType(SPELL_AURA_PHASE))
+            granted.insert(uint32(effect->GetMiscValueB()));
+
+        for (AuraEffect const* effect : unit->GetAuraEffectsByType(SPELL_AURA_PHASE_GROUP))
+            if (std::vector<uint32> const* phasesInGroup = sDBCManager.GetPhasesForGroup(effect->GetMiscValueB())) // unknown group: no phase list
+                granted.insert(phasesInGroup->begin(), phasesInGroup->end());
+    }
+
+    if (Creature* creature = ToCreature())
+        if (CreatureData const* data = sObjectMgr->GetCreatureData(creature->GetDBTableGUIDLow()))
+        {
+            if (data->phaseid)
+                granted.insert(data->phaseid);
+
+            if (data->phaseGroup)
+                if (std::vector<uint32> const* phasesInGroup = sDBCManager.GetPhasesForGroup(data->phaseGroup))
+                    granted.insert(phasesInGroup->begin(), phasesInGroup->end());
+        }
+
+    granted.erase(0);
+    return granted;
+}
+
 // Updates Area based phases, does not remove phases from auras
 // Phases from gm commands are not taken into calculations, they can be lost!!
 void WorldObject::UpdateAreaAndZonePhase()
 {
     bool updateNeeded = false;
-    PhaseAreaInfo const& allAreasPhases = sObjectMgr->GetAreaAndZonePhases();
-    uint32 zoneAndArea[] = { GetZoneId(), GetAreaId() };
+    std::set<uint32> const granted = GetGrantedPhases();
+    uint32 const zoneId = GetZoneId();
+    uint32 const areaId = GetAreaId();
 
-    // We first remove all phases from other areas & zones
-    for (auto itr = allAreasPhases.begin(); itr != allAreasPhases.end(); ++itr)
-        for (PhaseInfoStruct const& phase : itr->second)
-            if (!sDBCManager.IsInArea(GetAreaId(), itr->first))
-                updateNeeded = SetPhased(phase.id, false, false) || updateNeeded; // not in area, remove phase, true if there was something removed
-
-    // Then we add the phases from this area and zone if conditions are met
-    // Zone is done before Area, so if Area does not meet condition, the phase will be removed
-    for (uint32 area : zoneAndArea)
+    // Remove phases listed for other areas, and those of this zone and area whose condition fails.
+    // A phase that stays granted is never removed, not even briefly: removing it would drop phase bound auras.
+    for (auto const& areaPhases : sObjectMgr->GetAreaAndZonePhases())
     {
-        if (std::vector<PhaseInfoStruct> const* currentPhases = sObjectMgr->GetPhasesForArea(area))
-        {
-            for (PhaseInfoStruct const& phaseInfoStruct : *currentPhases)
-            {
-                bool apply = sConditionMgr->IsObjectMeetToConditions(this, phaseInfoStruct.Conditions);
+        bool const otherArea = !sDBCManager.IsInArea(areaId, areaPhases.first);
+        if (!otherArea && areaPhases.first != zoneId && areaPhases.first != areaId)
+            continue;
 
-                // add or remove phase depending of condition
-                updateNeeded = SetPhased(phaseInfoStruct.id, false, apply) || updateNeeded;
-            }
-        }
+        for (PhaseInfoStruct const& phase : areaPhases.second)
+            if (!granted.count(phase.id))
+                updateNeeded = SetPhased(phase.id, false, false) || updateNeeded;
     }
 
-    // do not remove a phase if it would be removed by an area but we have the same phase from an aura
-    if (Unit* unit = ToUnit())
-    {
-        Unit::AuraEffectList const& auraPhaseList = unit->GetAuraEffectsByType(SPELL_AURA_PHASE);
-        for (Unit::AuraEffectList::const_iterator itr = auraPhaseList.begin(); itr != auraPhaseList.end(); ++itr)
-        {
-            uint32 phase = uint32((*itr)->GetMiscValueB());
-            bool up = SetPhased(phase, false, true);
-            if (!updateNeeded && up)
-                updateNeeded = true;
-        }
-        Unit::AuraEffectList const& auraPhaseGroupList = unit->GetAuraEffectsByType(SPELL_AURA_PHASE_GROUP);
-        for (Unit::AuraEffectList::const_iterator itr = auraPhaseGroupList.begin(); itr != auraPhaseGroupList.end(); ++itr)
-        {
-            bool up = false;
-            uint32 phaseGroup = uint32((*itr)->GetMiscValueB());
-            std::vector<uint32> const* phasesInGroup = sDBCManager.GetPhasesForGroup(phaseGroup);
-            if (phasesInGroup)   // (npc-add-phasegroup) unknown group: no phase list
-            for (uint32 phaseId : *phasesInGroup)
-                up = SetPhased(phaseId, false, true);
-            if (!updateNeeded && up)
-                updateNeeded = true;
-        }
-    }
+    for (uint32 phaseId : granted)
+        updateNeeded = SetPhased(phaseId, false, true) || updateNeeded;
 
     // only update visibility and send packets if there was a change in the phase list
     if (updateNeeded && GetTypeId() == TYPEID_PLAYER && IsInWorld())
-        ToPlayer()->GetSession()->SendSetPhaseShift(GetPhases(), GetTerrainSwaps(), GetWorldMapSwaps());
+        ToPlayer()->UpdatePhasing();
 
     // only update visibilty once, to prevent objects appearing for a moment while adding in multiple phases
     if (updateNeeded && IsInWorld())

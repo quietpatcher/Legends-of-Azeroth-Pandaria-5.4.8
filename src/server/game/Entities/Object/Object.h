@@ -440,6 +440,8 @@ class TC_GAME_API WorldObject : public Object, public WorldLocation
         void RebuildWorldMapAreaSwaps();
         void ClearWorldMapSwap(bool update = false);
         void UpdateAreaAndZonePhase();
+        // Phase ids this object currently gets from phase_area, phase auras or its creature spawn data
+        std::set<uint32> GetGrantedPhases();
 
         uint32 GetZoneId() const;
         uint32 GetAreaId() const;

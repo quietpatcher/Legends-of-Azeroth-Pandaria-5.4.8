@@ -197,6 +197,13 @@ public:
             Talk(SAY_ATTACKED, who);
         }
 
+        // Retail hotfix 2013-05-29: Muyoh can no longer be killed, his death left the dungeon unfinishable
+        void DamageTaken(Unit* /*attacker*/, uint32& damage) override
+        {
+            if (damage >= me->GetHealth())
+                damage = me->GetHealth() - 1;
+        }
+
         void JustDied(Unit* /*slayer*/) override
         {
             if (instance)

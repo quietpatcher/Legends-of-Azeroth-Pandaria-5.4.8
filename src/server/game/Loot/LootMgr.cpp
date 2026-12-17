@@ -2069,24 +2069,8 @@ void LootTemplate::CopyConditions(LootItem* li) const
 }
 
 // Rolls for every item in the template and adds the rolled items the the loot
-namespace
-{
-    // reference_loot_template chains can form a cycle in the world data; the reference walkers below stop
-    // at this depth instead of recursing until the stack overflows (real chains are a few levels deep)
-    constexpr uint32 LOOT_REF_MAX_DEPTH = 16;
-    thread_local uint32 t_lootRefDepth = 0;
-    struct LootRefDepthGuard
-    {
-        LootRefDepthGuard() { ++t_lootRefDepth; }
-        ~LootRefDepthGuard() { --t_lootRefDepth; }
-    };
-}
-
 void LootTemplate::Process(Loot& loot, bool rate, uint32 lootmode, uint8 groupId, Player* player) const
 {
-    if (t_lootRefDepth >= LOOT_REF_MAX_DEPTH)
-        return;
-    LootRefDepthGuard depthGuard;
     if (ProcessScriptedLoot(loot, player))
         return;
 
@@ -2141,9 +2125,6 @@ void LootTemplate::Process(Loot& loot, bool rate, uint32 lootmode, uint8 groupId
 // True if template includes at least 1 quest drop entry
 bool LootTemplate::HasQuestDrop(LootTemplateMap const& store, uint8 groupId) const
 {
-    if (t_lootRefDepth >= LOOT_REF_MAX_DEPTH)
-        return false;
-    LootRefDepthGuard depthGuard;
     if (groupId)                                            // Group reference
     {
         if (groupId > Groups.size())
@@ -2160,12 +2141,10 @@ bool LootTemplate::HasQuestDrop(LootTemplateMap const& store, uint8 groupId) con
         LootStoreItem* item = *i;
         if (item->mincountOrRef < 0)                        // References
         {
-            // the reference lives in reference_loot_template, as in Process(); a lookup in the calling store found
-            // unrelated templates with the same id, which could reference each other
-            LootTemplate const* Referenced = LootTemplates_Reference.GetLootFor(-item->mincountOrRef);
-            if (!Referenced)
+            LootTemplateMap::const_iterator Referenced = store.find(-item->mincountOrRef);
+            if (Referenced == store.end())
                 continue;                                   // Error message [should be] already printed at loading stage
-            if (Referenced->HasQuestDrop(store, item->group))
+            if (Referenced->second->HasQuestDrop(store, item->group))
                 return true;
         }
         else if (item->needs_quest)
@@ -2184,9 +2163,6 @@ bool LootTemplate::HasQuestDrop(LootTemplateMap const& store, uint8 groupId) con
 // True if template includes at least 1 quest drop for an active quest of the player
 bool LootTemplate::HasQuestDropForPlayer(LootTemplateMap const& store, Player const* player, uint8 groupId) const
 {
-    if (t_lootRefDepth >= LOOT_REF_MAX_DEPTH)
-        return false;
-    LootRefDepthGuard depthGuard;
     if (groupId)                                            // Group reference
     {
         if (groupId > Groups.size())
@@ -2204,12 +2180,10 @@ bool LootTemplate::HasQuestDropForPlayer(LootTemplateMap const& store, Player co
         LootStoreItem* item = *i;
         if (item->mincountOrRef < 0)                        // References processing
         {
-            // the reference lives in reference_loot_template, as in Process(); a lookup in the calling store found
-            // unrelated templates with the same id, which could reference each other
-            LootTemplate const* Referenced = LootTemplates_Reference.GetLootFor(-item->mincountOrRef);
-            if (!Referenced)
+            LootTemplateMap::const_iterator Referenced = store.find(-item->mincountOrRef);
+            if (Referenced == store.end())
                 continue;                                   // Error message already printed at loading stage
-            if (Referenced->HasQuestDropForPlayer(store, player, item->group))
+            if (Referenced->second->HasQuestDropForPlayer(store, player, item->group))
                 return true;
         }
         else if (player->HasQuestForItem(item->itemid))

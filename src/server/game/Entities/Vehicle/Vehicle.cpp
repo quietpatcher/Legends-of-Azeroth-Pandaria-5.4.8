@@ -33,18 +33,6 @@
 #include "Player.h"
 #include "Battleground.h"
 
-// T442 logging only: one-line state of a unit that is (or should be) a vehicle passenger
-static std::string T442Describe(Unit const* u)
-{
-    if (!u)
-        return "null";
-    return fmt::format("entry {} guid {} alive {} inWorld {} display {} native {} flags {:#x} flags2 {:#x} dyn {:#x} phase {:#x} scale {:.2f} vehicle {} trans {} seat {} invisAura {}",
-        u->GetEntry(), u->GetGUID().GetCounter(), u->IsAlive(), u->IsInWorld(), u->GetDisplayId(), u->GetNativeDisplayId(),
-        u->GetUInt32Value(UNIT_FIELD_FLAGS), u->GetUInt32Value(UNIT_FIELD_FLAGS_2), u->GetUInt32Value(OBJECT_FIELD_DYNAMIC_FLAGS),
-        u->GetPhaseMask(), u->GetObjectScale(), u->GetVehicle() ? u->GetVehicle()->GetBase()->GetEntry() : 0u,
-        u->GetTransGUID().GetCounter(), (int)u->GetTransSeat(), u->HasAuraType(SPELL_AURA_MOD_INVISIBILITY));
-}
-
 Vehicle::Vehicle(Unit* unit, VehicleEntry const* vehInfo, uint32 creatureEntry) :
 UsableSeatNum(0), _me(unit), _vehicleInfo(vehInfo), _creatureEntry(creatureEntry), _status(STATUS_NONE)
 {
@@ -213,20 +201,6 @@ void Vehicle::InstallAllAccessories(bool evading)
             if (Vehicle* kit = base->GetVehicleKit())
                 kit->AnnouncePassengers();
         }, delay);
-
-    // T442 logging only: seat dump 3 s after install
-    ObjectGuid t442Guid = _me->GetGUID();
-    _me->m_Events.AddLambdaEventAtOffset([base, t442Guid]()
-    {
-        Vehicle* kit = base->GetVehicleKit();
-        if (!kit || base->GetGUID() != t442Guid)
-            return;
-        for (int8 s = 0; s < 8; ++s)
-        {
-            Unit* p = kit->GetPassenger(s);
-            TC_LOG_INFO("entities.vehicle", "[T442] seatDump+3s vehicle {} guid {} seat {}: {}", base->GetEntry(), base->GetGUID().GetCounter(), (int32)s, p ? T442Describe(p) : "EMPTY");
-        }
-    }, 3000u);
 }
 
 void Vehicle::AnnouncePassengers()
@@ -238,11 +212,7 @@ void Vehicle::AnnouncePassengers()
     {
         Unit* passenger = ObjectAccessor::GetUnit(*_me, seat->second.Passenger.Guid);
         if (!passenger || passenger->GetTypeId() != TYPEID_UNIT || passenger->GetVehicle() != this || !passenger->IsAlive())
-        {
-            if (!seat->second.IsEmpty())
-                TC_LOG_INFO("entities.vehicle", "[T442] Announce skip vehicle {} seat {}: passenger {}", _me->GetEntry(), (int32)seat->first, T442Describe(passenger));
             continue;
-        }
         if (passenger->IsControlledByPlayer() || passenger->GetCharmerGUID())   // its place is the client's business
             continue;
 
@@ -546,10 +516,7 @@ void Vehicle::InstallAccessory(uint32 entry, int8 seatId, bool minion, uint8 typ
     if (minion)
         accessory->AddUnitTypeMask(UNIT_MASK_ACCESSORY);
 
-    bool t442Click = _me->HandleSpellClick(accessory, seatId);
-    TC_LOG_INFO("entities.vehicle", "[T442] InstallAccessory vehicle {} (guid {}) seat {} minion {} type {}: clickResult {} seatEmptyNow {} accessory: {}",
-        GetCreatureEntry(), _me->GetGUID().GetCounter(), (int32)seatId, minion, (uint32)type, t442Click,
-        GetPassenger(seatId) == nullptr, T442Describe(accessory));
+    (void)_me->HandleSpellClick(accessory, seatId);
 
     /// If for some reason adding accessory to vehicle fails it will unsummon in
     /// @VehicleJoinEvent::Abort
@@ -604,25 +571,18 @@ bool Vehicle::AddPassenger(Unit* unit, int8 seatId)
                     break;
 
         if (seat == Seats.end()) // no available seat
-        {
-            TC_LOG_INFO("entities.vehicle", "[T442] AddPassenger FAIL no available seat: vehicle {} unit {}", _me->GetEntry(), T442Describe(unit));
             return false;
-        }
     }
     else
     {
         seat = Seats.find(seatId);
         if (seat == Seats.end())
-        {
-            TC_LOG_INFO("entities.vehicle", "[T442] AddPassenger FAIL seat {} not in vehicle {}: unit {}", (int32)seatId, _me->GetEntry(), T442Describe(unit));
             return false;
-        }
 
         if (!seat->second.IsEmpty())
         {
             if (Unit* passenger = ObjectAccessor::GetUnit(*GetBase(), seat->second.Passenger.Guid))
             {
-                TC_LOG_INFO("entities.vehicle", "[T442] AddPassenger KICK seat {} vehicle {}: old {} / new {}", (int32)seatId, _me->GetEntry(), T442Describe(passenger), T442Describe(unit));
 
                 passenger->ExitVehicle();
             }
@@ -695,9 +655,6 @@ bool Vehicle::AddPassenger(Unit* unit, int8 seatId)
     init.SetTransportEnter();
     init.Launch();
 
-    TC_LOG_INFO("entities.vehicle", "[T442] AddPassenger OK vehicle {} seat {} (req {}) attach {:.2f}/{:.2f}/{:.2f} seatFlags {:#x}: {}", _me->GetEntry(), (int32)seat->first, (int32)seatId,
-        attachmentPos.GetPositionX(), attachmentPos.GetPositionY(), attachmentPos.GetPositionZ(), veSeat->m_flags, T442Describe(unit));
-
     if (Creature* creature = GetBase()->ToCreature())
     {
         if (creature->IsAIEnabled)
@@ -729,7 +686,6 @@ Vehicle* Vehicle::RemovePassenger(Unit* unit, Position* exitPosition)
     SeatMap::iterator seat = GetSeatIteratorForPassenger(unit);
     ASSERT(seat != Seats.end());
 
-    TC_LOG_INFO("entities.vehicle", "[T442] RemovePassenger vehicle {} seat {}: {}", _me->GetEntry(), (int32)seat->first, T442Describe(unit));
     TC_LOG_DEBUG("entities.vehicle", "Unit {} exit vehicle entry {} id {} dbguid {} seat {}",
         unit->GetName().c_str(), _me->GetEntry(), _vehicleInfo->m_ID, _me->GetGUID().GetCounter(), (int32)seat->first);
 

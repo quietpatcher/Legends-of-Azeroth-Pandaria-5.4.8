@@ -148,7 +148,7 @@ public:
                 }
             }
             player->CLOSE_GOSSIP_MENU();
-            player->TalkedToCreature(creature->GetEntry(), creature->GetGUID());
+            player->QuestObjectiveSatisfy(creature->GetEntry(), 1, QUEST_OBJECTIVE_MONSTER, creature->GetGUID());
         }
         return true;
     }

@@ -2666,16 +2666,6 @@ void LFGMgr::RemoveGroupData(ObjectGuid group)
         return;
     }
 
-    // A group disbanded while QUEUED must leave the QueueManager too. Otherwise its queuer outlives the
-    // members' queue data removed below, and the next QueueManager::UpdateQueueTimers reads queue data
-    // the members no longer have. Same effect as LeaveLfg's QUEUED branch; Disband does not call
-    // OnRemoveMember. Must run before the players are removed: GetQueueManager(group) picks the manager
-    // by a member's team. PROPOSAL is left alone on purpose, the proposal owns its queuers.
-    if (auto queues = GetGroupQueues(group))
-        for (auto&& itr : *queues)
-            if (GetState(group, itr.first) == LFG_STATE_QUEUED)
-                GetQueueManager(group).RemoveFromQueue(Queuer{ group, itr.first });
-
     // Make copy because I want RemovePlayerFromGroup for logging
     LfgGuidSet players = it->second.GetPlayers();
     for (auto&& player : players)

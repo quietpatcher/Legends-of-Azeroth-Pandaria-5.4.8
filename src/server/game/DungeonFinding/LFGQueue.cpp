@@ -650,16 +650,6 @@ void QueueManager::UpdateQueueTimers(time_t time)
         for (auto&& role : data.second.Roles)
             queuerRoles = (LfgRoles)(queuerRoles | (role.second & ~PLAYER_ROLE_LEADER));
 
-        // Never dereference a queuer whose roster or player queue data is already gone (a dangling entry,
-        // see LFGMgr::RemoveGroupData): Roles.begin() on an empty map, or GetSelectedDungeons() for a
-        // player without this queueId, reads past the end. Skip it.
-        if (data.second.Roles.empty() || !sLFGMgr->HasQueueId(data.second.Roles.begin()->first, data.second.QueueId))
-        {
-            TC_LOG_ERROR("lfg", "QueueManager::UpdateQueueTimers: dangling queuer [{}] queueId {} (roles={}) - skipped",
-                data.first.GetRawValue(), data.second.QueueId, uint32(data.second.Roles.size()));
-            continue;
-        }
-
         // We can just pick the first player in the group as the source for selected dungeon, since all members adopt the group leader's choice when queuing
         auto& dungeons = sLFGMgr->GetSelectedDungeons(data.second.Roles.begin()->first, data.second.QueueId);
         for (auto&& dungeonID : dungeons)

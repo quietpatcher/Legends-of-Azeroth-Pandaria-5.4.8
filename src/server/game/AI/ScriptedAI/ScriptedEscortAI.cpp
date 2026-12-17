@@ -134,29 +134,26 @@ void EscortAI::MoveInLineOfSight(Unit* who)
     }
 }
 
-static void FailEscortQuest(Player* player, uint32 questId)
-{
-    if (Group* group = player->GetGroup())
-    {
-        for (GroupReference* groupRef = group->GetFirstMember(); groupRef != NULL; groupRef = groupRef->next())
-            if (Player* member = groupRef->GetSource())
-                if (member->GetQuestStatus(questId) == QUEST_STATUS_INCOMPLETE)
-                    member->FailQuest(questId);
-    }
-    else
-    {
-        if (player->GetQuestStatus(questId) == QUEST_STATUS_INCOMPLETE)
-            player->FailQuest(questId);
-    }
-}
-
 void EscortAI::JustDied(Unit* /*killer*/)
 {
     if ((!HasEscortState(STATE_ESCORT_ESCORTING) && !HasEscortState(STATE_ESCORT_JUMPING)) || !m_uiPlayerGUID || !m_pQuestForEscort)
         return;
 
     if (Player* player = GetPlayerForEscort())
-        FailEscortQuest(player, m_pQuestForEscort->GetQuestId());
+    {
+        if (Group* group = player->GetGroup())
+        {
+            for (GroupReference* groupRef = group->GetFirstMember(); groupRef != NULL; groupRef = groupRef->next())
+                if (Player* member = groupRef->GetSource())
+                    if (member->GetQuestStatus(m_pQuestForEscort->GetQuestId()) == QUEST_STATUS_INCOMPLETE)
+                        member->FailQuest(m_pQuestForEscort->GetQuestId());
+        }
+        else
+        {
+            if (player->GetQuestStatus(m_pQuestForEscort->GetQuestId()) == QUEST_STATUS_INCOMPLETE)
+                player->FailQuest(m_pQuestForEscort->GetQuestId());
+        }
+    }
 }
 
 void EscortAI::InitializeAI()
@@ -323,10 +320,6 @@ void EscortAI::UpdateAI(uint32 diff)
             if (DespawnAtFar && !IsPlayerOrGroupInRange())
             {
                 TC_LOG_DEBUG("scripts", "EscortAI failed because player/group was to far away or not found");
-
-                if (m_pQuestForEscort)
-                    if (Player* player = GetPlayerForEscort())
-                        FailEscortQuest(player, m_pQuestForEscort->GetQuestId());
 
                 if (m_bCanInstantRespawn)
                 {

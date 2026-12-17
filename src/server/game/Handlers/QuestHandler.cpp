@@ -759,8 +759,7 @@ void WorldSession::HandleQuestgiverCompleteQuest(WorldPacket& recvData)
                 _player->PlayerTalkClass->SendQuestGiverOfferReward(quest, playerGuid, true);
         }
 
-        // object is null when a quest handed in from the log names no giver in reach
-        if (Creature* creature = object ? object->ToCreature() : nullptr)
+        if (Creature* creature = object->ToCreature())
             sScriptMgr->OnQuestComplete(_player, creature, quest);
     }
 }

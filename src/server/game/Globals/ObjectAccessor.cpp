@@ -56,10 +56,7 @@ void HashMapHolder<T>::Remove(T* o)
 {
     std::unique_lock<std::shared_mutex> lock(*GetLock());
 
-    // a stale object must not remove the live entry registered under the same GUID
-    auto itr = GetContainer().find(o->GetGUID());
-    if (itr != GetContainer().end() && itr->second == o)
-        GetContainer().erase(itr);
+    GetContainer().erase(o->GetGUID());
 }
 
 template<class T>
@@ -105,9 +102,7 @@ namespace PlayerNameMapHolder
 
     void Remove(Player* p)
     {
-        auto itr = PlayerNameMap.find(p->GetName());
-        if (itr != PlayerNameMap.end() && itr->second == p)
-            PlayerNameMap.erase(itr);
+        PlayerNameMap.erase(p->GetName());
     }
 
     Player* Find(std::string const& name)

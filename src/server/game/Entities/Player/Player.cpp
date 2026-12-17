@@ -1142,6 +1142,13 @@ void Player::Update(uint32 p_time)
 
     sScriptMgr->OnPlayerBeforeUpdate(this, p_time);
 
+    // done here and not inside the aura or level change itself, which must not be re-entered
+    if (m_phaseAreaOutdated)
+    {
+        m_phaseAreaOutdated = false;
+        UpdateAreaAndZonePhase();
+    }
+
     uint64 victimGuid = GetVictim() ? GetVictim()->GetGUID() : 0;
     m_assistTimer += p_time;
     for (auto it = m_lastTargets.begin(); it != m_lastTargets.end();)
@@ -3087,6 +3094,7 @@ void Player::GiveLevel(uint8 level)
     phaseUpdateData.AddConditionType(CONDITION_LEVEL);
 
     phaseMgr.NotifyConditionChanged(phaseUpdateData);
+    SetPhaseAreaOutdated(); // phase_area rows with a level condition
 
     // Refer-A-Friend
     if (GetSession()->GetRecruiterId())
@@ -5661,11 +5669,6 @@ void Player::CleanupChannels()
 
 void Player::UpdateLocalChannels(uint32 newZone)
 {
-    // zone changes run on the map-update threads, and the ChannelMgr and Channel member lists are shared
-    // by every map, so two players changing zones on different maps at once raced on the same containers
-    static std::mutex channelsLock;
-    std::lock_guard<std::mutex> guard(channelsLock);
-
     if (GetSession()->PlayerLoading() && !IsBeingTeleportedFar())
         return;                                              // The client handles it automatically after loading, but not after teleporting
 
@@ -17744,7 +17747,7 @@ uint16 Player::GetReqKillOrCastCurrentCount(uint32 quest_id, int32 entry)
     if (!qInfo)
         return 0;
 
-    if (qInfo->HasQuestObjectiveType(QUEST_OBJECTIVE_MONSTER))
+    if (qInfo->HasQuestObjectiveType(QUEST_OBJECTIVE_ITEM))
         for (auto const& questObjective : qInfo->Objectives)
             if (questObjective.Type == QUEST_OBJECTIVE_MONSTER && questObjective.ObjectID == entry)
                 return GetQuestObjectiveCounter(questObjective.ID);
@@ -25282,6 +25285,21 @@ void Player::UpdateVisibilityOf(WorldObject* target)
     {
         if (CanSeeOrDetect(target, false, true))
         {
+            // Vehicle first, as in the grid variant below: the create of a passenger names its vehicle as transport,
+            // and the client never attaches it when that vehicle does not exist yet (cart seen empty of its puller).
+            if (Unit* unit = target->ToUnit())
+            {
+                if (Creature* vehicle = unit->GetVehicleCreatureBase())
+                {
+                    if (!HaveAtClient(vehicle))
+                    {
+                        UpdateVisibilityOf(vehicle);
+                        if (!HaveAtClient(vehicle))
+                            return;
+                    }
+                }
+            }
+
             target->SendUpdateToPlayer(this);
             m_clientGUIDs.insert(target->GetGUID());
             m_VignetteMgr.OnWorldObjectAppear(target);
@@ -32312,12 +32330,10 @@ void Player::UpdatePhasing()
 {
     RebuildTerrainSwaps(); // to set default map swaps
 
-    GetSession()->SendSetPhaseShift(GetPhases(), GetTerrainSwaps(), GetWorldMapSwaps());
-}
-
-void Player::PlayerSendSetPhaseShift(std::set<uint32> const& phaseIds)
-{
-    RebuildTerrainSwaps(); // to set default map swaps
+    // The client replaces its whole phase list with each packet, so always send the phases
+    // from phase_area and auras together with those from phase_definitions
+    std::set<uint32> phaseIds = GetPhases();
+    phaseMgr.GetActivePhases(phaseIds);
 
     GetSession()->SendSetPhaseShift(phaseIds, GetTerrainSwaps(), GetWorldMapSwaps());
 }

@@ -273,42 +273,7 @@ void PhaseData::SendPhaseMaskToPlayer()
 void PhaseData::SendPhaseshiftToPlayer()
 {
     // Client side update
-    std::set<uint32> phaseIds;
-    std::set<uint32> terrainswaps;
-    std::set<uint32> worldMapAreas;
-    uint32 flags = 0;
-
-    for (PhaseInfoContainer::const_iterator itr = spellPhaseInfo.begin(); itr != spellPhaseInfo.end(); ++itr)
-    {
-        if (itr->second.terrainswapmap)
-            terrainswaps.insert(itr->second.terrainswapmap);
-
-        if (itr->second.phaseId)
-            phaseIds.insert(itr->second.phaseId);
-
-        if (itr->second.worldMapArea)
-            worldMapAreas.insert(itr->second.worldMapArea);
-    }
-
-    // Phase Definitions
-    for (std::list<PhaseDefinition const*>::const_iterator itr = activePhaseDefinitions.begin(); itr != activePhaseDefinitions.end(); ++itr)
-    {
-        if ((*itr)->phaseId)
-            phaseIds.insert((*itr)->phaseId);
-
-        if ((*itr)->terrainswapmap)
-            terrainswaps.insert((*itr)->terrainswapmap);
-
-        if ((*itr)->worldMapArea)
-            worldMapAreas.insert((*itr)->worldMapArea);
-
-        if ((*itr)->flags)
-            flags = (*itr)->flags;
-    }
-
-    //player->GetSession()->SendSetPhaseShift(phaseIds, terrainswaps, worldMapAreas, flags);
-    // Remove this when phase_definition has been deleted.
-    player->PlayerSendSetPhaseShift(phaseIds);
+    player->UpdatePhasing();
 }
 
 void PhaseData::GetActivePhases(std::set<uint32>& phases) const

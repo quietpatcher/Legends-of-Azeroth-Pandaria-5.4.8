@@ -108,8 +108,6 @@ struct BotLifeInfo
     uint32 questRetarget = 0;        // how often the objective destination was re-picked
     uint32 npcChase = 0;             // times the bot walked after a giver / ender on a path
     uint32 questIdleSince = 0;       // nothing to fight or open at the quest spot since then
-    uint32 escortStillSince = 0;     // escort quest: the giver stands still and offers it again since then
-    uint32 escortStillSeen = 0;      // last time that was seen (a gap starts the wait anew)
     std::unordered_map<uint32, uint32> questStarted;   // questId -> ms accepted
     std::unordered_map<uint32, uint32> avoidNpc;       // creature entry -> ms until retry (as a quest giver)
     std::unordered_map<uint32, uint32> avoidEnder;     // creature entry -> ms until retry (as a quest ender)
@@ -360,9 +358,6 @@ struct BotLifeInfo
     uint32 nextWalkBring = 0;                      // walker: the next try to bring it to a quest giver of its zones
     uint32 zjDiagNext = 0;                         // diagnostics of the Zar'jira fight: the next log line
     uint32 dungeonBosses = 0;
-    uint32 dungeonBossSeen = 0;      // (final-first) dungeonBosses at dungeonBossSince
-    uint32 dungeonBossSince = 0;     // (final-first) time of the last boss kill
-    uint32 dungeonLfgId = 0;         // (final-first) dungeon finder id of a bot party run, 0 = unknown
     uint32 dungeonWingArea = 0;      // (wing-area) set every leader tick from the group: 0 = no area wing
     uint32 dungeonWingList = 0;      // (wing-area) dungeon finder id of a wing from a boss list, 0 = none
 
@@ -404,9 +399,6 @@ struct BotLifeInfo
         dungeonSealedVisited.clear();
         dungeonSealedBosses = 0;
         dungeonStateBase = -1;
-        dungeonBossSeen = 0;
-        dungeonBossSince = 0;
-        dungeonLfgId = 0;
         dungeonDynPicks.clear();
         // the event NPCs of the last run (the spawn ids are the same in every instance)
         dungeonSkipWhy.clear();

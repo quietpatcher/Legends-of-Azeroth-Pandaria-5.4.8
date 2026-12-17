@@ -623,17 +623,6 @@ class instance_mogu_shan_palace : public InstanceMapScript
                         {
                             SetBossState(DATA_TRIAL_OF_THE_KING, DONE);
 
-                            // The lords give up instead of dying, so nothing ends their combat with the group: without this the
-                            // players stay in combat after the trial and a retired lord keeps following them
-                            for (ObjectGuid lordGuid : { m_uiMingGuid, m_uiKuaiGuid, m_uiHaiyanGuid })
-                            {
-                                if (Creature* lord = instance->GetCreature(lordGuid))
-                                {
-                                    lord->GetThreatManager().ClearAllThreat();
-                                    lord->CombatStop(true);
-                                }
-                            }
-
                             if (GameObject* go = GetGameObjectFromStorage(GO_TRIAL_CHEST))
                                 SetData64(TYPE_TRIAL_ENDED, go->GetGUID());
 

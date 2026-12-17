@@ -2880,7 +2880,8 @@ public:
     template<class T>
     void UpdateVisibilityOf(T* target, UpdateData& data, std::set<Unit*>& visibleNow);
     void UpdatePhasing();
-    void PlayerSendSetPhaseShift(std::set<uint32> const& phaseIds);
+    // recompute the phase_area phases on the next update
+    void SetPhaseAreaOutdated() { m_phaseAreaOutdated = true; }
 
     uint8 m_forced_speed_changes [MAX_MOVE_TYPE];
 
@@ -3701,6 +3702,7 @@ protected:
     uint32 _maxPersonalArenaRate;
 
     PhaseMgr phaseMgr;
+    bool m_phaseAreaOutdated = false;
 
     BattlePetMgr* m_battlePetMgr;
 

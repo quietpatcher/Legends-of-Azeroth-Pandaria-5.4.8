@@ -659,7 +659,7 @@ public:
         {
             creature->SetFaction(FACTION_RATCHET);
             if (EscortAI* pEscortAI = CAST_AI(npc_wizzlecrank_shredder::npc_wizzlecrank_shredderAI, creature->AI()))
-                pEscortAI->Start(true, player->GetGUID(), quest);   // with the quest: it fails when the Shredder dies
+                pEscortAI->Start(true, player->GetGUID());
         }
         return true;
     }
