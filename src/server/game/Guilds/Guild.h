@@ -848,6 +848,13 @@ public:
     void SendGuildXP(WorldSession* session = NULL) const;
     void SendBankTabText(WorldSession* session, uint8 tabId) const;
     void SendPermissions(WorldSession* session) const;
+
+    // Bot guilds (a module): read a bank slot, and set up ranks and bank tabs without an online guild master.
+    // World thread only.
+    Item* GetBankItem(uint8 tabId, uint8 slotId) const;
+    void SetRankInfoSystem(uint32 rankIndex, std::string const& name, uint32 rights, uint32 moneyPerDay, GuildBankRightsAndSlotsVec const& rightsAndSlots);
+    void SetBankTabInfoSystem(uint8 tabId, std::string const& name, std::string const& icon);
+
     void SendMoneyInfo(WorldSession* session) const;
     void SendLoginInfo(WorldSession* session);
     void SendNewsUpdate(WorldSession* session);

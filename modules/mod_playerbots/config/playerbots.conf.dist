@@ -191,6 +191,12 @@ AiPlayerbot.RandomBotGuildSizeMax = 15
 # server to resume normal random bot guild assignment.
 AiPlayerbot.DeleteRandomBotGuilds = 0
 
+# Random bots keep what they own: no periodic randomize (level, gear, bags, money, talents, glyphs), and a refresh (after
+# death, before a dungeon finder group, on the teleport timer) only repairs and adds missing potions and weapon stones.
+# Bots of the addclass accounts are not included: they are made to fit their master.
+# Default: 1 (0 = as AzerothCore)
+AiPlayerbot.KeepRandomBotItems = 1
+
 # Randombots will invite players to groups/raids/guilds
 AiPlayerbot.RandomBotInvitePlayer = 0
 

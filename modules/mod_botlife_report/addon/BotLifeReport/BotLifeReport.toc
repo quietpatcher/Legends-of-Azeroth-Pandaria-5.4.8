@@ -1,0 +1,8 @@
+## Interface: 50400
+## Title: BotLifeReport
+## Notes: Report a bug on this realm in a few clicks, and answer questions about your reports.
+## Author: quietpatcher
+## Version: 1.0
+## SavedVariables: BotLifeReportDB
+
+BotLifeReport.lua

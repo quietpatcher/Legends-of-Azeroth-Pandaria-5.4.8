@@ -45,6 +45,7 @@
 #include "Event.h"
 #include "ItemVisitors.h"
 #include "ObjectGuid.h"
+#include "PlayerbotAI.h"
 #include "Playerbots.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
@@ -119,14 +120,25 @@ private:
 class SellVendorItemsVisitor : public SellItemsVisitor
 {
 public:
-    SellVendorItemsVisitor(SellAction* action, AiObjectContext* con) : SellItemsVisitor(action) { context = con; }
+    SellVendorItemsVisitor(SellAction* action, AiObjectContext* con, bool keepForAuction)
+        : SellItemsVisitor(action), context(con), keepForAuction(keepForAuction)
+    {
+    }
 
     AiObjectContext* context;
+    bool keepForAuction;
 
     bool Visit(Item* item) override
     {
         ItemUsage usage = context->GetValue<ItemUsage>("item usage", item->GetEntry())->Get();
         if (usage != ITEM_USAGE_VENDOR && usage != ITEM_USAGE_AH)
+            return true;
+
+        // A bot on its own keeps what the auction house takes: rare and epic pieces always, green ones as long as
+        // the bags have room (the same limit as "should sell"). A player who gives the command still sells it all.
+        uint32 const quality = item->GetTemplate()->Quality;
+        if (usage == ITEM_USAGE_AH && keepForAuction
+            && (quality >= ITEM_QUALITY_RARE || (quality == ITEM_QUALITY_UNCOMMON && context->GetValue<uint8>("bag space")->Get() <= 80)))
             return true;
 
         return SellItemsVisitor::Visit(item);
@@ -145,7 +157,7 @@ bool SellAction::Execute(Event event)
 
     if (text == "vendor")
     {
-        SellVendorItemsVisitor visitor(this, context);
+        SellVendorItemsVisitor visitor(this, context, !botAI->HasRealPlayerMaster());
         IterateItems(&visitor);
         return true;
     }

@@ -526,6 +526,7 @@ bool PlayerbotAIConfig::Initialize()
     // AC PlayerbotAIConfig.cpp:580-582
     randomBotGuildCount = sConfigMgr->GetIntDefault("AiPlayerbot.RandomBotGuildCount", 20);
     randomBotGuildSizeMax = sConfigMgr->GetIntDefault("AiPlayerbot.RandomBotGuildSizeMax", 15);
+    keepRandomBotItems = sConfigMgr->GetBoolDefault("AiPlayerbot.KeepRandomBotItems", true);
     deleteRandomBotGuilds = sConfigMgr->GetBoolDefault("AiPlayerbot.DeleteRandomBotGuilds", false);
 
     // AC PlayerbotAIConfig.cpp:586-594

@@ -403,7 +403,8 @@ void AiFactory::AddDefaultCombatStrategies(Player* player, PlayerbotAI* const fa
         }
         case CLASS_DRUID:
         {
-            if (spec == Specializations::SPEC_DRUID_BALANCE)
+            // a druid without a specialization (below level 10) had no rotation at all and stood still in a fight
+            if (spec == Specializations::SPEC_DRUID_BALANCE || spec == Specializations::SPEC_NONE)
             {
                 // #163 S8 gap fix (b) (AC parity, AiFactory.cpp:351): "cc" was never added to any
                 // druid engine, so Cyclone/Hibernate/Entangling Roots's CC actions had no strategy to

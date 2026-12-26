@@ -111,6 +111,7 @@ uint32 CapitalZoneIdOf(Player* bot);
 namespace RoamTransport
 {
 bool DefersRandomTeleport(Player* bot);
+extern bool (*HoldTeleportHook)(Player* bot);
 }  // namespace RoamTransport
 
 RandomPlayerbotMgr::RandomPlayerbotMgr()
@@ -669,6 +670,9 @@ namespace
 bool PickDeferredPandarenFaction(Player* bot);   // #952, defined below
 }
 
+// Set by a module that forms groups of random bots: true for a bot that stays in its group although a random bot leads it.
+bool (*RandomBotKeepGroupHook)(Player* bot) = nullptr;
+
 bool RandomPlayerbotMgr::ProcessBot(Player* player)
 {
     ObjectGuid bot = player->GetGUID();
@@ -729,6 +733,7 @@ bool RandomPlayerbotMgr::ProcessBot(Player* player)
     if (Group* group = player->GetGroup())
     {
         if (!group->isLFGGroup() && !group->isBFGroup() && !group->isBGGroup() &&
+            !(RandomBotKeepGroupHook && RandomBotKeepGroupHook(player)) &&
             IsRandomBot(ObjectAccessor::FindConnectedPlayer(group->GetLeaderGUID())))
         {
             PlayerbotAI* leaverAI = GET_PLAYERBOT_AI(player);
@@ -1298,7 +1303,8 @@ void RandomPlayerbotMgr::Revive(Player* player)
     // level-appropriate grind/hub spot from TravelMgr, never a city or a farm-zone point that can land on a
     // battleground/arena map (death-parity-followup.md Gap 2 - GetFarmZoneForPlayer handed out BG/arena maps
     // that Player::TeleportTo silently refuses, leaving the bot stuck at the graveyard).
-    RandomTeleportGrindForLevel(player);   // AC Revive (Bot/RandomPlayerbotMgr.cpp:1593)
+    if (!RoamTransport::HoldTeleportHook || !RoamTransport::HoldTeleportHook(player))
+        RandomTeleportGrindForLevel(player);   // AC Revive (Bot/RandomPlayerbotMgr.cpp:1593)
 }
 
 void RandomPlayerbotMgr::Clear(Player* bot)
@@ -1399,6 +1405,9 @@ void RandomPlayerbotMgr::Randomize(Player* bot)
     if (IsRandomBot(bot))
     {
         if (bot->InBattleground())   // AC :1958
+            return;
+
+        if (BotFactory::KeepsItems(bot))
             return;
 
         if (bot->GetLevel() < 3 || (bot->GetLevel() < 56 && bot->GetClass() == CLASS_DEATH_KNIGHT))
@@ -3336,7 +3345,8 @@ void RandomPlayerbotMgr::OnBotLoginInternal(Player* const bot)
         for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
             if (bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
                 ++equipped;
-        if (equipped < 5)
+        // a bot that keeps its items gets a kit only when it wears nothing at all
+        if (equipped < (BotFactory::KeepsItems(bot) ? 1u : 5u))
         {
             factory.InitEquipment(false);
             TC_LOG_INFO("playerbots", "Bot %s (level %u) logged in with %u equipped item(s) - re-geared (#946)",

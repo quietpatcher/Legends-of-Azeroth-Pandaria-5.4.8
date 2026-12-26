@@ -15,6 +15,8 @@ public:
     static void Init();
     void Refresh();
     void Randomize(bool incremental);
+    // AiPlayerbot.KeepRandomBotItems: a bot of a random bot account that is not an addclass bot
+    static bool KeepsItems(Player* bot);
     void ClearEverything();
 
     void InitEquipment(bool incremental, bool second_chance = false);

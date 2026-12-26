@@ -707,6 +707,9 @@ void BotFactory::InitConsumables()
 // InitConsumables stocks. AC's ITEM_SUBCLASS_FOOD is 5.4.8's ITEM_SUBCLASS_FOOD_DRINK.
 void BotFactory::CleanupConsumables()
 {
+    if (KeepsItems(bot))
+        return;
+
     std::vector<Item*> itemsToDelete;
 
     std::vector<Item*> items;
@@ -798,8 +801,21 @@ void BotFactory::Prepare()
     // after the talent/spell/item reset (AC :823-824).
 }
  
+bool BotFactory::KeepsItems(Player* bot)
+{
+    return sPlayerbotAIConfig->keepRandomBotItems && bot->GetSession()
+        && sPlayerbotAIConfig->IsInRandomAccountList(bot->GetSession()->GetAccountId())
+        && !sRandomPlayerbotMgr->IsAddclassBot(bot->GetGUID().GetCounter());
+}
+
 void BotFactory::Randomize(bool incremental)
 {
+    if (KeepsItems(bot))
+    {
+        TC_LOG_DEBUG("playerbots", "%s is not randomized (KeepRandomBotItems)", bot->GetName().c_str());
+        return;
+    }
+
     TC_LOG_DEBUG("playerbots", "%s randomizing %s (level %u class = %s)...", (incremental ? "Incremental" : "Full"),
             bot->GetName().c_str(), level, ClassToString((Classes)bot->GetClass()).c_str());
 
@@ -920,6 +936,17 @@ void BotFactory::Randomize(bool incremental)
  
 void BotFactory::Refresh()
 {
+    // the bags, money, professions, pets and enchants stay as they are
+    if (KeepsItems(bot))
+    {
+        InitPotions();      // only when it has none
+        InitConsumables();  // up to the count it lacks
+        bot->DurabilityRepairAll(false, 1.0f, false);
+        if (bot->isDead())
+            bot->ResurrectPlayer(1.0f, false);
+        return;
+    }
+
     // #707: AC PlayerbotFactory::Refresh (Bot/Factory/PlayerbotFactory.cpp:1060) empties the bags on every refresh -
     // the 1-5 h teleport cycle, revive and LFG join (RandomPlayerbotMgr::Refresh, AC :2170-2199). It is what keeps an AC
     // random bot's bags from filling up; nothing else does (AC's "maintenance" strategy is off, AiFactory.cpp:630).

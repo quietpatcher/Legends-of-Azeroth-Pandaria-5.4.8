@@ -2470,6 +2470,10 @@ namespace RoamTransport
         }
     }
 
+    // Set by a module that steers bots: true for a bot that is busy where it is (a quest under way), so the periodic, the
+    // level-up and the revive teleport leave it there.
+    bool (*HoldTeleportHook)(Player* bot) = nullptr;
+
     // #890 (w90 Z3 Debora, Z4 Darcellis, t890-ramp-probe Galanie: "[WANDER] <bot> kind=qg entry=55382 ... tz=101.8"): AC's
     // GO_GRIND / GO_CAMP Execute first walks to any quest giver within 80 yd (SearchQuestGiverAndAcceptOrReward). Below
     // the Orgrimmar tower that is Gamon-like NPC 55382 on the upper level (z 101.8), reachable only by the elevator the
@@ -2482,6 +2486,8 @@ namespace RoamTransport
     // than kDeferTeleportCapMs; the trip is already moving the bot somewhere level-appropriate. Any thread.
     bool DefersRandomTeleport(Player* bot)
     {
+        if (bot && HoldTeleportHook && HoldTeleportHook(bot))
+            return true;
         if (!bot || g_activeTrips.load(std::memory_order_relaxed) <= 0)
             return false;
         std::lock_guard<std::mutex> lock(g_tripMutex);

@@ -1,0 +1,128 @@
+###################################################################################################
+# BotLife module (mod_botlife)
+#
+# A daily life for the random bots, next to the playerbots module: auction house, professions, guilds,
+# flight paths, boats and zeppelins, town visits, chat, and - when switched on - quests, parties and dungeons.
+#
+# The keys are read from the world server configuration: copy the ones to change into worldserver.conf.
+# Every key has the default shown here. Off by default: Quests, Parties, Dungeons, HeroicDungeons, LfgFill,
+# LfgLead, Ferry, RelocateForLevel and UseMoveFarTo.
+#
+# Fighting, resting and gear stay with the playerbots module. Battlegrounds and raids are not in this module.
+###################################################################################################
+
+BotLife.Archaeology = 1
+BotLife.AuctionBattlePets = 150
+BotLife.AuctionBuyChance = 30
+BotLife.AuctionHouse = 1
+BotLife.AuctionMaxPerBot = 8
+BotLife.AuctionPostPerVisit = 6
+BotLife.CalendarSignups = 20
+BotLife.Chat = 1
+BotLife.CraftsPerVisit = 4
+BotLife.Debug = 0
+BotLife.DigMinutes = 60
+BotLife.Emotes = 1
+BotLife.Enable = 1
+BotLife.EventRaidSize = 20
+# Ids (guild.guildid, separated by commas) of guilds led by a player that bots join too, and up to how many members.
+# The bots also give a share of their gold to these guilds.
+# ExtraBotGuildBank: ids of guilds that get bankers, a share of the gold and the bank layout of a bot guild. This
+# OVERWRITES the names and rights of their ranks 1, 3 and 4, and the names of their bank tabs.
+BotLife.ExtraBotGuilds = ""
+BotLife.ExtraBotGuildSize = 175
+BotLife.ExtraBotGuildBank = ""
+BotLife.Ferry = 0
+BotLife.FerryChance = 25
+BotLife.FerryDockRange = 300
+BotLife.FerryDockWaitMin = 12
+BotLife.FerryRetryAfterFailMin = 10
+BotLife.FerryRideMin = 20
+BotLife.Fishing = 1
+BotLife.FishingMinutes = 45
+BotLife.GuildBank = 1
+BotLife.GuildBankers = 1
+BotLife.GuildBankFreeSlots = 30
+BotLife.GuildBankGoldCap = 20
+BotLife.GuildBankGoldPct = 5
+BotLife.GuildChatInterval = 150
+BotLife.GuildEvents = 1
+BotLife.GuildFoundLevel = 30
+BotLife.GuildJoinLevel = 10
+# BotLife.GuildNamesAlliance = "<name>,<name>,..."   (default: a built-in list)
+# BotLife.GuildNamesHorde = "<name>,<name>,..."   (default: a built-in list)
+BotLife.GuildRepair = 1
+BotLife.GuildRepairGold = 25
+BotLife.GuildRepairMinBank = 2000
+BotLife.Guilds = 1
+BotLife.GuildShare = 80
+BotLife.GuildSize = 160
+# Dungeon finder. LfgFill: bots of the missing roles join the queue of a real player, LfgFillDelay seconds after the player.
+# LfgLead: inside, the tank bot leads the group (a player who queued as the tank leads it). Both work next to
+# AiPlayerbot.RandomBotJoinLfg. With LFG.Boot.BotsFollowLeader = 1 (worldserver.conf) the player leads the group and decides on a kick.
+BotLife.LfgFill = 0
+BotLife.LfgFillDelay = 5
+BotLife.LfgLead = 0
+BotLife.PandarenFaction = 1
+BotLife.PandarenIsle = 1
+BotLife.Professions = 1
+BotLife.Taxi = 1
+BotLife.TaxiCooldown = 600
+BotLife.TaxiMasterRange = 300
+BotLife.TaxiMinDistance = 800
+BotLife.TaxiPerMinute = 6
+BotLife.TownMinutesMax = 90
+BotLife.TownMinutesMin = 40
+BotLife.TownVisits = 1
+BotLife.ZoneChat = 1
+BotLife.ZoneChatInterval = 240
+
+# Armor from a vendor for empty and grey/white armor slots, paid from the bot purse (town visits)
+BotLife.VendorGear = 1
+
+# A ghost that has not got back to its corpse after four minutes is revived there (nobody within 150 yards)
+BotLife.GhostRevive = 1
+
+# Move a bot to an area that fits its level (off: the playerbots engine places bots itself)
+BotLife.RelocateForLevel = 0
+
+# Walk with MoveFarTo of the playerbots engine (its stuck recovery; boats, zeppelins, flight paths and portals to
+# another map). Off: the path walking and the flight and boat planning of BotLife itself.
+BotLife.UseMoveFarTo = 0
+
+# The quest engine of BotLife for the bots in one level band: take quests, work on them, hand them in and loot
+# their own kills. Off: questing stays with the playerbots engine.
+BotLife.Quests = 0
+BotLife.QuestMinLevel = 1
+BotLife.QuestMaxLevel = 10
+BotLife.MaxQuests = 3
+# seconds before a quest that does not finish is abandoned
+BotLife.QuestTimeout = 1500
+# sit and regenerate below half health or 30 % mana before the next fight (only with BotLife.Quests)
+BotLife.Rest = 1
+# Parties of bots of the quest engine (needs BotLife.Quests), off by default. Not for dungeon groups or groups with a player.
+# Every member does the quests itself; it takes over those of the leader and goes for them first. A party ends when it has
+# nothing in common any more or gains nothing. PartyShare: percent of the bots of the quest engine; minutes a party lasts.
+BotLife.Parties = 0
+BotLife.PartyShare = 25
+# most bots in such a party, the leader included (2 to 5)
+BotLife.PartySizeMax = 3
+BotLife.PartyMinutesMin = 30
+BotLife.PartyMinutesMax = 75
+# guild mates in the zone come before strangers next door
+BotLife.GuildGroups = 1
+# Dungeon groups of five random bots with a tank as leader, that walk the instance boss by boss. DungeonParties: groups at a
+# time; DungeonMinutes: time limit of a run; a dungeon the bots fail is left alone for BadDungeonRetryHours (beaten before)
+# or BadDungeonRetryDays. DungeonFocus: dungeon ids (LfgDungeons.dbc), DungeonFocusChance percent of the groups go there.
+BotLife.Dungeons = 0
+BotLife.HeroicDungeons = 0
+BotLife.DungeonParties = 6
+BotLife.DungeonMinutes = 50
+BotLife.BadDungeonRetryHours = 3
+BotLife.BadDungeonRetryDays = 3
+BotLife.DungeonFocus = ""
+BotLife.DungeonFocusChance = 0
+# map ids that are never picked
+BotLife.DungeonExcludeMaps = "43"
+# keep the record of quests the bots keep failing (table botlife_quest_record)
+BotLife.QuestLearning = 1

@@ -274,6 +274,7 @@ public:
     uint32 randomBotGuildCount;
     uint32 randomBotGuildSizeMax;
     bool deleteRandomBotGuilds;
+    bool keepRandomBotItems;
 
     // Guild tasks, AC PlayerbotAIConfig.h:332-337 (GuildTaskMgr, dormant as in AC).
     bool guildTaskEnabled;

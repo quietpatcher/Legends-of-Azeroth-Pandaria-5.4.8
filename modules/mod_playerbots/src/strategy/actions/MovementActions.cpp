@@ -461,9 +461,21 @@ bool MovementAction::MoveTo(WorldObject* target, float distance, MovementPriorit
     return MoveTo(target->GetMapId(), dx, dy, dz, false, false, false, false, priority);
 }
 
+// A bot on foot in a dungeon does not walk into lava by itself: behind or away from a target that stands in lava (Slagmaw, Ragefire
+// Chasm) is a spot in it, and the floor below the lava is walkable for the navmesh.
+static bool IsLavaInDungeon(Player const* bot, float x, float y, float z)
+{
+    Map* map = bot->GetMap();
+    return map->IsDungeon() && !bot->IsFlying() && !bot->GetVehicle() && !bot->GetTransport()
+        && (map->GetLiquidStatus(bot->GetPhaseMask(), x, y, z, MAP_LIQUID_TYPE_MAGMA, nullptr, bot->GetCollisionHeight())
+            & MAP_LIQUID_STATUS_IN_CONTACT);
+}
+
 bool MovementAction::MoveTo(uint32 mapId, float x, float y, float z, bool idle, bool react, bool normal_only,
     bool exact_waypoint, MovementPriority priority, bool lessDelay, bool backwards)
 {
+    if (IsLavaInDungeon(bot, x, y, z))
+        return false;
     UpdateMovementState();
     if (!IsMovingAllowed(mapId, x, y, z))
     {
@@ -562,7 +574,7 @@ bool MovementAction::MoveTo(uint32 mapId, float x, float y, float z, bool idle, 
     {
         float modifiedZ;
         Movement::PointsArray path = SearchForBestPath(x, y, z, modifiedZ, sPlayerbotAIConfig->maxMovementSearchTime, normal_only);
-        if (modifiedZ == INVALID_HEIGHT)
+        if (modifiedZ == INVALID_HEIGHT || IsLavaInDungeon(bot, x, y, modifiedZ))
         {
             return false;
         }

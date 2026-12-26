@@ -30,6 +30,7 @@
 #include "MapReference.h"
 #include "Player.h"
 #include "WorldSession.h"
+#include <algorithm>
 #include <cmath>
 
 namespace Movement
@@ -354,6 +355,56 @@ namespace Movement
                 static_cast<BattlegroundSA*>(bg)->ClipPathAtClosedGates(unit, path);
     }
 
+    // A bot on foot in a dungeon stops on the edge of lava or slime. A path to something in it (a corpse) ends there, also with the
+    // navmesh in order: the path generator takes the pool for deep water and draws a straight line. Walking out is free, and so is a
+    // stretch up to 6 yards that comes out again: some places have no other way. One liquid lookup per 3 yards of a new path.
+    static void ClipPathAtLava(Unit* unit, PointsArray& path)
+    {
+        Player* bot = unit->ToPlayer();
+        if (!bot || path.size() < 2 || !bot->GetSession() || !bot->GetSession()->IsBot() || !bot->GetMap()->IsDungeon()
+            || bot->IsFlying() || bot->GetVehicle() || bot->GetTransGUID())
+            return;
+
+        auto burns = [bot](Vector3 const& p)
+        {
+            return (bot->GetMap()->GetLiquidStatus(bot->GetPhaseMask(), p.x, p.y, p.z, MAP_LIQUID_TYPE_MAGMA | MAP_LIQUID_TYPE_SLIME, nullptr,
+                bot->GetCollisionHeight()) & MAP_LIQUID_STATUS_IN_CONTACT) != 0;
+        };
+
+        bool wasDry = !burns(path[0]);
+        Vector3 edge = path[0];     // last dry point
+        size_t edgeIdx = 1;         // path point that follows it
+        float wet = 0.0f;           // yards in the liquid since then
+        for (size_t i = 1; i < path.size(); ++i)
+        {
+            Vector3 const a = path[i - 1];
+            Vector3 const b = path[i];
+            float const len = (b - a).length();
+            uint32 const steps = std::max<uint32>(1, uint32(std::ceil(len / 3.0f)));
+            for (uint32 s = 1; s <= steps; ++s)
+            {
+                Vector3 const p = a + (b - a) * (float(s) / steps);
+                if (!burns(p))
+                {
+                    wasDry = true;
+                    edge = p;
+                    edgeIdx = i;
+                    wet = 0.0f;
+                }
+                else if (wasDry)
+                {
+                    wet += len / steps;
+                    if (wet > 6.0f || (i + 1 == path.size() && s == steps))
+                    {
+                        path[edgeIdx] = edge;
+                        path.resize(edgeIdx + 1);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     void MoveSplineInit::MoveTo(const Vector3& dest, bool generatePath, bool forceDestination)
     {
         if (generatePath)
@@ -364,6 +415,7 @@ namespace Movement
             {
                 PointsArray points = path.GetPath();
                 ClipPathAtClosedGates(unit, points);
+                ClipPathAtLava(unit, points);
                 MovebyPath(points);
                 return;
             }
@@ -376,7 +428,11 @@ namespace Movement
         // (a vehicle seat entry, Vehicle.cpp, passes a seat offset with the transform disabled)
         PointsArray line = { Vector3(unit->GetPositionX(), unit->GetPositionY(), unit->GetPositionZ()), dest };
         if (args.TransformForTransport)
+        {
             ClipPathAtClosedGates(unit, line);
+            if (generatePath)
+                ClipPathAtLava(unit, line);
+        }
         args.path[1] = transform(line.back());
     }
 

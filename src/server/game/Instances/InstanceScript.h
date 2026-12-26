@@ -383,6 +383,15 @@ class InstanceScript : public ZoneScript
         // which left no way to iterate every encounter - the Shaman "Totemic Recall" trigger needs it to
         // tell whether ANY boss is IN_PROGRESS (AC ShamanTriggers.cpp:198). Additive; no behaviour change.
         uint32 GetEncounterCount() const { return bosses.size(); }
+        // a passage door of a boss that is not done yet: the encounter keeps it shut
+        bool IsHeldEncounterDoor(uint32 entry) const
+        {
+            DoorInfoMapBounds range = doors.equal_range(entry);
+            for (DoorInfoMap::const_iterator itr = range.first; itr != range.second; ++itr)
+                if (itr->second.type == DOOR_TYPE_PASSAGE && itr->second.bossInfo && itr->second.bossInfo->state != DONE)
+                    return true;
+            return false;
+        }
         BossBoundaryMap const* GetBossBoundary(uint32 id) const { return id < bosses.size() ? &bosses[id].boundary : NULL; }
 
         // Achievement criteria additional requirements check

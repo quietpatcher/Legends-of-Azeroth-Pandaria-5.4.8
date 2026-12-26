@@ -1,0 +1,5778 @@
+/*
+ * This file is part of BotLife, a module for the Legends of Azeroth Pandaria Project (LoA-Pandaria-Playerbots by
+ * 1LineAtaTime). It builds on the playerbots module, which comes from AzerothCore mod-playerbots.
+ *
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License as published by the
+ * Free Software Foundation; either version 2 of the License, or (at your
+ * option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+ * more details.
+ *
+ * You should have received a copy of the GNU General Public License along
+ * with this program. If not, see <http://www.gnu.org/licenses/>.
+ */
+
+/*
+ * BotLife quest engine: the quest data cache, taking, working on and handing in quests.
+ */
+
+#include "BotLife.h"
+#include "BotLifeCompat.h"
+#include "Vehicle.h"
+#include "TemporarySummon.h"
+#include "Chat.h"
+#include "PlayerbotSpec.h"
+#include "Bag.h"
+#include "BotFactory.h"
+#include "RandomItemManager.h"
+#include "Config.h"
+#include "Creature.h"
+#include "DatabaseEnv.h"
+#include "DBCStores.h"
+#include "DB2Stores.h"
+#include "LFGMgr.h"
+#include "LastSpellCastValue.h"
+#include "GameObject.h"
+#include "GameObjectAI.h"
+#include "CellImpl.h"
+#include "GridNotifiers.h"
+#include "GridNotifiersImpl.h"
+#include "GameTime.h"
+#include "DBCStores.h"   // taxi nodes and paths
+#include "Group.h"
+#include "InstanceSaveMgr.h"
+#include "MapManager.h"
+#include "World.h"
+#include "Item.h"
+#include "Log.h"
+#include "LootMgr.h"
+#include "Map.h"
+#include "MotionMaster.h"
+#include "MoveSpline.h"
+#include "ChaseMovementGenerator.h"
+#include "ObjectAccessor.h"
+#include "ObjectMgr.h"
+#include "PathGenerator.h"
+#include "Player.h"
+#include "SpellAuraEffects.h"
+#include "NewRpgDuelSpot.h"
+#include "PlayerbotAI.h"
+#include "Playerbots.h"
+#include "ServerFacade.h"
+#include "QuestDef.h"
+#include "ReputationMgr.h"
+#include "Random.h"
+#include "RandomPlayerbotMgr.h"
+#include "Timer.h"
+#include "CreatureAI.h"
+#include "GossipDef.h"
+#include "ScriptMgr.h"
+#include "Spell.h"
+#include "SpellInfo.h"
+#include "SpellMgr.h"
+#include "Opcodes.h"
+#include "WorldPacket.h"
+#include "WorldSession.h"
+#include <algorithm>
+#include <numeric>
+#include <mutex>
+#include <cmath>
+#include <limits>
+#include <set>
+#include <tuple>
+#include <unordered_set>
+#include <sstream>
+#include "ScriptedGossip.h"
+
+namespace
+{
+    constexpr float QUEST_AREA_RADIUS = 45.0f;
+    constexpr float MAX_TRAVEL_DIST = 3000.0f;
+
+    std::string JoinIds(std::vector<uint32> const& ids, size_t from, size_t to)
+    {
+        std::ostringstream out;
+        for (size_t i = from; i < to; ++i)
+        {
+            if (i != from)
+                out << ',';
+            out << ids[i];
+        }
+        return out.str();
+    }
+
+    enum
+    {
+        QUEST_DK_RUNEFORGING        = 12842,
+        QUEST_POWERING_OUR_DEFENSES = 8490,   // Eversong Woods, Infused Crystal
+        NPC_INFUSED_CRYSTAL         = 16364,
+        NPC_ENRAGED_WRAITH_8490     = 17086,
+        NPC_UNWORTHY_INITIATE       = 29519,
+        GO_ACHERUS_RUNEFORGE        = 190557,
+        SPELL_RUNEFORGING_CREDIT    = 54586,
+    };
+
+    float Dist2d(float x1, float y1, float x2, float y2)
+    {
+        float dx = x1 - x2, dy = y1 - y2;
+        return std::sqrt(dx * dx + dy * dy);
+    }
+
+    constexpr float TRIGGER_CELL = 100.0f;
+    uint64 TriggerCellKey(uint32 map, float x, float y)
+    {
+        int32 cx = int32(std::floor(x / TRIGGER_CELL)), cy = int32(std::floor(y / TRIGGER_CELL));
+        return (uint64(map) << 40) | (uint64(uint32(cx + 0x8000) & 0xFFFFF) << 20) | uint64(uint32(cy + 0x8000) & 0xFFFFF);
+    }
+}
+
+// the quest part of the data cache (quest givers, kill credit and item sources, area triggers, quest item use)
+void BotLifeMgr::LoadQuestCaches()
+{
+    // spawns that only exist during a game event (seasonal NPCs and objects) are skipped
+    std::unordered_set<uint32> eventCreatures, eventObjects;
+    if (QueryResult result = WorldDatabase.Query("SELECT guid FROM game_event_creature"))
+        do { eventCreatures.insert(result->Fetch()[0].GetUInt32()); } while (result->NextRow());
+    if (QueryResult result = WorldDatabase.Query("SELECT guid FROM game_event_gameobject"))
+        do { eventObjects.insert(result->Fetch()[0].GetUInt32()); } while (result->NextRow());
+
+    // --- creature spawns (phase 1, open world only)
+    uint32 spawnCount = 0;
+    if (QueryResult result = WorldDatabase.Query("SELECT guid, id, map, zoneId, position_x, position_y, position_z, phaseMask FROM creature "
+        "WHERE (phaseMask & 1) = 1 AND phaseId = 0 AND phaseGroup = 0"))
+    {
+        do
+        {
+            Field* f = result->Fetch();
+            if (eventCreatures.count(f[0].GetUInt32()))
+                continue;
+            BotLifeSpawn s;
+            s.entry = f[1].GetUInt32();
+            s.map = f[2].GetUInt16();
+            s.zone = uint16(f[3].GetUInt32());
+            s.x = f[4].GetFloat();
+            s.y = f[5].GetFloat();
+            s.z = f[6].GetFloat();
+            s.phaseMask = f[7].GetUInt32();
+            MapEntry const* me = sMapStore.LookupEntry(s.map);
+            if (!me || me->Instanceable())
+                continue;
+            _creatureSpawns[s.entry].push_back(s);
+            ++spawnCount;
+        } while (result->NextRow());
+    }
+    // a creature that stands only in another phase - the quest puts the player into it
+    std::set<uint32> phasedOnly;
+    if (QueryResult result = WorldDatabase.Query("SELECT guid, id, map, zoneId, position_x, position_y, position_z, phaseMask, phaseId, phaseGroup FROM creature "
+        "WHERE NOT ((phaseMask & 1) = 1 AND phaseId = 0 AND phaseGroup = 0)"))
+    {
+        std::unordered_map<uint32, std::vector<BotLifeSpawn>> phased;
+        do
+        {
+            Field* f = result->Fetch();
+            if (eventCreatures.count(f[0].GetUInt32()))   // also with plain spawns elsewhere
+                continue;
+            BotLifeSpawn s;
+            s.entry = f[1].GetUInt32();
+            s.map = f[2].GetUInt16();
+            s.zone = uint16(f[3].GetUInt32());
+            s.x = f[4].GetFloat();
+            s.y = f[5].GetFloat();
+            s.z = f[6].GetFloat();
+            s.phaseMask = (f[8].GetUInt32() || f[9].GetUInt32()) ? 0 : f[7].GetUInt32();
+            s.phaseId = f[8].GetUInt32();
+            MapEntry const* me = sMapStore.LookupEntry(s.map);
+            if (!me || me->Instanceable())
+                continue;
+            phased[s.entry].push_back(s);
+        } while (result->NextRow());
+        for (auto& p : phased)
+        {
+            spawnCount += uint32(p.second.size());
+            auto& list = _creatureSpawns[p.first];
+            if (list.empty())
+                phasedOnly.insert(p.first);
+            list.insert(list.end(), p.second.begin(), p.second.end());   // next to the plain spawns
+        }
+    }
+
+    // --- quest givers per map
+    uint32 giverCount = 0;
+    if (QueryResult result = WorldDatabase.Query("SELECT DISTINCT id FROM creature_queststarter"))
+    {
+        do
+        {
+            uint32 entry = result->Fetch()[0].GetUInt32();
+            auto it = _creatureSpawns.find(entry);
+            // a giver that stands only in a phase is in the list as well: FindQuestGiver
+            // takes it for a bot that is in that phase
+            if (it == _creatureSpawns.end())
+                continue;
+            for (BotLifeSpawn const& s : it->second)
+            {
+                _questGivers[s.map].push_back(s);
+                ++giverCount;
+            }
+        } while (result->NextRow());
+    }
+
+    // --- kill credit sources
+    if (QueryResult result = WorldDatabase.Query("SELECT entry, KillCredit1, KillCredit2 FROM creature_template WHERE KillCredit1 <> 0 OR KillCredit2 <> 0"))
+    {
+        do
+        {
+            Field* f = result->Fetch();
+            uint32 entry = f[0].GetUInt32();
+            for (uint8 i = 1; i <= 2; ++i)
+                if (uint32 credit = f[i].GetUInt32())
+                    _killCreditSources[credit].push_back(entry);
+        } while (result->NextRow());
+    }
+
+    // which quests lead into a quest (NextQuestID) - a chain step stays worth doing when it is grey
+    _questLeadsIn.clear();
+    for (auto const& qp : sObjectMgr->GetQuestTemplates())
+        if (uint32 next = qp.second->GetNextQuestId())
+            _questLeadsIn[next].push_back(qp.first);
+
+    // --- sources for quest objective items
+    std::set<uint32> itemSet;
+    std::set<uint32> goEntries;
+    for (auto const& qp : sObjectMgr->GetQuestTemplates())
+        for (QuestObjective const& obj : qp.second->GetObjectives())
+        {
+            if (obj.Type == QUEST_OBJECTIVE_ITEM && obj.ObjectID)
+                itemSet.insert(obj.ObjectID);
+            else if (obj.Type == QUEST_OBJECTIVE_GAMEOBJECT && obj.ObjectID)
+                goEntries.insert(obj.ObjectID);   // an object to use
+        }
+    // spells a C++ script casts, out of sight of the data (botlife_spell_hint)
+    std::unordered_map<uint32, std::vector<uint32>> spellHints;
+    PlayerbotsDatabase.DirectExecute("CREATE TABLE IF NOT EXISTS botlife_spell_hint (spell INT UNSIGNED NOT NULL, casts INT UNSIGNED NOT NULL, "
+        "comment VARCHAR(160) NOT NULL DEFAULT '', PRIMARY KEY (spell, casts))");
+    if (QueryResult result = PlayerbotsDatabase.Query("SELECT spell, casts FROM botlife_spell_hint"))
+    {
+        do
+        {
+            Field* f = result->Fetch();
+            spellHints[f[0].GetUInt32()].push_back(f[1].GetUInt32());
+        } while (result->NextRow());
+    }
+    // tools - items whose use makes an objective item - are looked up as well
+    std::unordered_map<uint32, std::vector<std::pair<uint32, uint32>>> toolItems;   // objective item -> (tool, its spell)
+    for (auto const& it : *sObjectMgr->GetItemTemplateStore())
+    {
+        ItemTemplate const& proto = it.second;
+        for (uint8 i = 0; i < MAX_ITEM_PROTO_SPELLS; ++i)
+        {
+            if (proto.Spells[i].SpellId <= 0 || proto.Spells[i].SpellTrigger != ITEM_SPELLTRIGGER_ON_USE)
+                continue;
+            std::set<uint32> made;
+            std::vector<uint32> chain{ uint32(proto.Spells[i].SpellId) };
+            auto hint = spellHints.find(chain[0]);   // (what a script casts for it)
+            if (hint != spellHints.end())
+                chain.insert(chain.end(), hint->second.begin(), hint->second.end());
+            for (size_t n = 0; n < chain.size() && n < 4; ++n)
+                if (SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(chain[n]))
+                    for (uint8 e = 0; e < MAX_SPELL_EFFECTS; ++e)
+                    {
+                        uint32 const effect = spellInfo->Effects[e].Effect;
+                        uint32 const item = spellInfo->Effects[e].ItemType;
+                        if ((effect == SPELL_EFFECT_CREATE_ITEM || effect == SPELL_EFFECT_CREATE_ITEM_2) && item && item != it.first && itemSet.count(item))
+                            made.insert(item);
+                        if (spellInfo->Effects[e].TriggerSpell)
+                            chain.push_back(spellInfo->Effects[e].TriggerSpell);
+                    }
+            for (uint32 item : made)
+                toolItems[item].emplace_back(it.first, uint32(proto.Spells[i].SpellId));
+        }
+    }
+    for (auto const& tl : toolItems)
+        for (auto const& tool : tl.second)
+            itemSet.insert(tool.first);
+    std::unordered_map<uint32, std::vector<std::pair<uint32, float>>> itemDrops;   // item -> (creature, chance)
+    std::vector<uint32> items(itemSet.begin(), itemSet.end());
+    for (size_t from = 0; from < items.size(); from += 1000)
+    {
+        size_t to = std::min(items.size(), from + 1000);
+        std::string ids = JoinIds(items, from, to);
+        if (QueryResult result = WorldDatabase.Query(BL_SQL("SELECT ct.entry, clt.item, clt.ChanceOrQuestChance FROM creature_loot_template clt "
+            "JOIN creature_template ct ON ct.lootid = clt.entry WHERE clt.mincountOrRef > 0 AND clt.item IN ({})", ids)))
+        {
+            do
+            {
+                Field* f = result->Fetch();
+                float chance = std::fabs(f[2].GetFloat());
+                if (chance <= 0.0f)
+                    chance = 20.0f;   // equal chance within a loot group
+                itemDrops[f[1].GetUInt32()].emplace_back(f[0].GetUInt32(), chance);   // (filtered below)
+            } while (result->NextRow());
+        }
+        if (QueryResult result = WorldDatabase.Query(BL_SQL("SELECT gt.entry, glt.item FROM gameobject_loot_template glt "
+            "JOIN gameobject_template gt ON gt.data1 = glt.entry WHERE gt.type = 3 AND glt.mincountOrRef > 0 AND glt.item IN ({})", ids)))
+        {
+            do
+            {
+                Field* f = result->Fetch();
+                _itemGoSources[f[1].GetUInt32()].push_back(f[0].GetUInt32());
+                goEntries.insert(f[0].GetUInt32());
+            } while (result->NextRow());
+        }
+        // or a vendor sells it for money (Rhapsody Malt for the Beer Basted Boar Ribs)
+        if (QueryResult result = WorldDatabase.Query(BL_SQL("SELECT entry, item FROM npc_vendor WHERE type = 1 AND ExtendedCost = 0 AND item IN ({})", ids)))
+        {
+            do
+            {
+                Field* f = result->Fetch();
+                _itemVendorSources[uint32(f[1].GetInt32())].push_back(f[0].GetUInt32());
+            } while (result->NextRow());
+        }
+    }
+    // the creatures that really drop an item - at least a tenth of the best chance (and 1 %)
+    uint32 dropsLeftOut = 0;
+    for (auto const& drop : itemDrops)
+    {
+        float best = 0.0f;
+        for (auto const& d : drop.second)
+            best = std::max(best, d.second);
+        float const threshold = best >= 1.0f ? std::max(1.0f, best * 0.1f) : best * 0.5f;
+        auto& list = _itemCreatureSources[drop.first];
+        for (auto const& d : drop.second)
+        {
+            if (d.second < threshold)
+            {
+                ++dropsLeftOut;
+                continue;
+            }
+            if (std::find(list.begin(), list.end(), d.first) == list.end())
+                list.push_back(d.first);
+        }
+    }
+    BL_LOG_INFO("playerbots", "BotLife: {} creatures left out as a source of a quest item (a chance far below the best)", dropsLeftOut);
+    // spell focus objects the item of a quest has to be used at (the moonwell for a phial)
+    {
+        std::unordered_map<uint32, std::vector<uint32>> focusObjects;
+        for (auto const& gt : *sObjectMgr->GetGameObjectTemplates())
+            if (gt.second.type == GAMEOBJECT_TYPE_SPELL_FOCUS && gt.second.spellFocus.focusId)
+                focusObjects[gt.second.spellFocus.focusId].push_back(gt.first);
+        for (auto const& qp : sObjectMgr->GetQuestTemplates())
+        {
+            ItemTemplate const* proto = qp.second->GetSrcItemId() ? sObjectMgr->GetItemTemplate(qp.second->GetSrcItemId()) : nullptr;
+            if (!proto)
+                continue;
+            for (uint8 i = 0; i < MAX_ITEM_PROTO_SPELLS; ++i)
+            {
+                if (proto->Spells[i].SpellId <= 0 || proto->Spells[i].SpellTrigger != ITEM_SPELLTRIGGER_ON_USE)
+                    continue;
+                SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(uint32(proto->Spells[i].SpellId));
+                auto fo = spellInfo && spellInfo->RequiresSpellFocus ? focusObjects.find(spellInfo->RequiresSpellFocus) : focusObjects.end();
+                if (fo == focusObjects.end())
+                    continue;
+                _focusObjects[spellInfo->RequiresSpellFocus] = fo->second;
+                goEntries.insert(fo->second.begin(), fo->second.end());
+            }
+        }
+        for (auto const& tl : toolItems)   // where the tools are used (a runeforge)
+            for (auto const& tool : tl.second)
+            {
+                SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(tool.second);
+                auto fo = spellInfo && spellInfo->RequiresSpellFocus ? focusObjects.find(spellInfo->RequiresSpellFocus) : focusObjects.end();
+                if (fo == focusObjects.end())
+                    continue;
+                _focusObjects[spellInfo->RequiresSpellFocus] = fo->second;
+                goEntries.insert(fo->second.begin(), fo->second.end());
+            }
+    }
+    // quest objects (a crate, a body, a wanted poster) give and take quests as well
+    std::set<uint32> goGiverEntries;
+    if (QueryResult result = WorldDatabase.Query("SELECT DISTINCT id FROM gameobject_queststarter"))
+    {
+        do
+        {
+            goGiverEntries.insert(result->Fetch()[0].GetUInt32());
+        } while (result->NextRow());
+    }
+    goEntries.insert(goGiverEntries.begin(), goGiverEntries.end());
+    // items whose equip spell gives a kill credit, and the chests they are looted from
+    _equipCredits.clear();
+    _equipItemChests.clear();
+    std::vector<uint32> equipChests;   // (their spawns stand in a class phase)
+    {
+        std::vector<uint32> equipItems;
+        if (QueryResult result = WorldDatabase.Query("SELECT entry FROM item_template WHERE spelltrigger_1 = 1 OR spelltrigger_2 = 1 "
+            "OR spelltrigger_3 = 1 OR spelltrigger_4 = 1 OR spelltrigger_5 = 1"))
+        {
+            do
+            {
+                uint32 const entry = result->Fetch()[0].GetUInt32();
+                ItemTemplate const* proto = sObjectMgr->GetItemTemplate(entry);
+                if (!proto)
+                    continue;
+                for (uint8 i = 0; i < MAX_ITEM_PROTO_SPELLS; ++i)
+                {
+                    if (proto->Spells[i].SpellId <= 0 || proto->Spells[i].SpellTrigger != ITEM_SPELLTRIGGER_ON_EQUIP)
+                        continue;
+                    std::vector<uint32> chain{ uint32(proto->Spells[i].SpellId) };
+                    for (size_t n = 0; n < chain.size() && n < 6; ++n)
+                        if (SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(chain[n]))
+                            for (uint8 e = 0; e < MAX_SPELL_EFFECTS; ++e)
+                            {
+                                if ((spellInfo->Effects[e].Effect == SPELL_EFFECT_KILL_CREDIT || spellInfo->Effects[e].Effect == SPELL_EFFECT_KILL_CREDIT2)
+                                    && spellInfo->Effects[e].MiscValue > 0)
+                                {
+                                    auto& list = _equipCredits[uint32(spellInfo->Effects[e].MiscValue)];
+                                    if (std::find(list.begin(), list.end(), entry) == list.end())
+                                        list.push_back(entry);
+                                    equipItems.push_back(entry);
+                                }
+                                if (spellInfo->Effects[e].TriggerSpell)
+                                    chain.push_back(spellInfo->Effects[e].TriggerSpell);
+                            }
+                }
+            } while (result->NextRow());
+        }
+        if (!equipItems.empty())
+            if (QueryResult result = WorldDatabase.Query(BL_SQL("SELECT gt.entry, glt.item FROM gameobject_loot_template glt "
+                "JOIN gameobject_template gt ON gt.data1 = glt.entry WHERE gt.type = 3 AND glt.mincountOrRef > 0 AND glt.item IN ({})",
+                JoinIds(equipItems, 0, std::min<size_t>(equipItems.size(), 1000)))))
+            {
+                do
+                {
+                    Field* f = result->Fetch();
+                    _equipItemChests[f[1].GetUInt32()].push_back(f[0].GetUInt32());
+                    goEntries.insert(f[0].GetUInt32());
+                    equipChests.push_back(f[0].GetUInt32());
+                } while (result->NextRow());
+            }
+    }
+    // a creature the quest giver calls up when the quest is accepted (SmartAI 'quest accepted' -> a
+    // spell with a summon effect): it counts as standing at the start of its waypoint path, or at the giver (Swiftclaw 38002)
+    {
+        uint32 acceptSummons = 0;
+        if (QueryResult result = WorldDatabase.Query("SELECT entryorguid, action_param1 FROM smart_scripts WHERE source_type = 0 AND entryorguid > 0 "
+            "AND event_type = 19 AND action_type IN (11, 85, 86) AND action_param1 > 0"))
+        {
+            do
+            {
+                Field* f = result->Fetch();
+                auto giver = _creatureSpawns.find(uint32(f[0].GetInt32()));
+                SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(f[1].GetUInt32());
+                if (!spellInfo || giver == _creatureSpawns.end() || giver->second.empty())
+                    continue;
+                BotLifeSpawn const at = giver->second.front();   // (a copy: the map below may rehash)
+                for (uint8 e = 0; e < MAX_SPELL_EFFECTS; ++e)
+                {
+                    if (spellInfo->Effects[e].Effect != SPELL_EFFECT_SUMMON || spellInfo->Effects[e].MiscValue <= 0)
+                        continue;
+                    uint32 const summoned = uint32(spellInfo->Effects[e].MiscValue);
+                    if (_creatureSpawns.count(summoned))
+                        continue;
+                    BotLifeSpawn s = at;
+                    s.entry = summoned;
+                    if (QueryResult wp = WorldDatabase.Query(BL_SQL("SELECT position_x, position_y, position_z FROM waypoints WHERE entry = {} ORDER BY pointid LIMIT 1", summoned)))
+                    {
+                        Field* w = wp->Fetch();
+                        s.x = w[0].GetFloat();
+                        s.y = w[1].GetFloat();
+                        s.z = w[2].GetFloat();
+                    }
+                    _creatureSpawns[summoned].push_back(s);
+                    ++acceptSummons;
+                }
+            } while (result->NextRow());
+        }
+        BL_LOG_INFO("playerbots", "BotLife: {} creatures a quest giver calls up at accept", acceptSummons);
+    }
+    // items a click on a creature hands out: the click spell makes the item, itself or
+    // through a spell it triggers
+    _itemClickSources.clear();
+    _questEventSources.clear();   // (filled here and with the SmartAI scripts below)
+    _questEventObjects.clear();
+    if (QueryResult result = WorldDatabase.Query("SELECT DISTINCT npc_entry, spell_id FROM npc_spellclick_spells"))
+    {
+        do
+        {
+            Field* f = result->Fetch();
+            uint32 const npc = f[0].GetUInt32();
+            if (!_creatureSpawns.count(npc))
+                continue;
+            std::vector<uint32> chain{ f[1].GetUInt32() };
+            for (size_t n = 0; n < chain.size() && n < 6; ++n)
+                if (SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(chain[n]))
+                    for (uint8 e = 0; e < MAX_SPELL_EFFECTS; ++e)
+                    {
+                        if ((spellInfo->Effects[e].Effect == SPELL_EFFECT_CREATE_ITEM || spellInfo->Effects[e].Effect == SPELL_EFFECT_CREATE_ITEM_2)
+                            && spellInfo->Effects[e].ItemType)
+                        {
+                            auto& list = _itemClickSources[spellInfo->Effects[e].ItemType];
+                            if (std::find(list.begin(), list.end(), npc) == list.end())
+                                list.push_back(npc);
+                        }
+                        // or the click completes a quest (a launcher to ride)
+                        if (spellInfo->Effects[e].Effect == SPELL_EFFECT_QUEST_COMPLETE && spellInfo->Effects[e].MiscValue > 0)
+                        {
+                            auto& list = _questEventSources[uint32(spellInfo->Effects[e].MiscValue)];
+                            if (std::none_of(list.begin(), list.end(), [&](BotLifeCreditSource const& s) { return s.creature == npc && s.click; }))
+                            {
+                                BotLifeCreditSource src;
+                                src.creature = npc;
+                                src.click = true;
+                                list.push_back(src);
+                            }
+                        }
+                        if (spellInfo->Effects[e].TriggerSpell)
+                            chain.push_back(spellInfo->Effects[e].TriggerSpell);
+                    }
+        } while (result->NextRow());
+    }
+    // a click that calls up the creature dropping the quest item, scripted in C++ (not in the data):
+    // Grandma's Cat (14401) - a click on Chance (36459) brings Lucius the Cruel (36461), who carries Chance the Cat (49281)
+    {
+        static constexpr std::pair<uint32, uint32> kClickSummons[] = { { 49281, 36459 } };   // (item, creature to click)
+        for (auto const& cs : kClickSummons)
+            if (_creatureSpawns.count(cs.second))
+            {
+                auto& list = _itemClickSources[cs.first];
+                if (std::find(list.begin(), list.end(), cs.second) == list.end())
+                    list.push_back(cs.second);
+            }
+    }
+    BL_LOG_INFO("playerbots", "BotLife: {} quest items a click on a creature hands out", _itemClickSources.size());
+    // objects that hand an objective item out after a gossip (SmartAI on the object: gossip
+    // select / hello -> add item, directly or in the linked row)
+    _gossipItemObjects.clear();
+    if (QueryResult result = WorldDatabase.Query("SELECT s.entryorguid, IF(s.action_type = 56, s.action_param1, l.action_param1) FROM smart_scripts s "
+        "LEFT JOIN smart_scripts l ON l.source_type = 1 AND l.entryorguid = s.entryorguid AND l.id = s.link AND l.event_type = 61 AND l.action_type = 56 "
+        "WHERE s.source_type = 1 AND s.entryorguid > 0 AND s.event_type IN (62, 64) AND (s.action_type = 56 OR l.action_type = 56)"))
+    {
+        do
+        {
+            Field* f = result->Fetch();
+            uint32 const go = uint32(f[0].GetInt32()), item = f[1].GetUInt32();
+            if (!itemSet.count(item))
+                continue;
+            auto& list = _itemGoSources[item];
+            if (std::find(list.begin(), list.end(), go) == list.end())
+                list.push_back(go);
+            goEntries.insert(go);
+            _gossipItemObjects.insert(go);
+        } while (result->NextRow());
+    }
+    // objects whose SmartAI gives a kill credit to the player who opens them
+    _creditObjects.clear();
+    // or that summon the credit creature (a prison, a horn, remains to disturb)
+    // ... or that hand the credit out through a timed action list (the Merchant Square Door)
+    if (QueryResult result = WorldDatabase.Query("SELECT DISTINCT entryorguid, action_param1, action_type FROM smart_scripts "
+        "WHERE source_type = 1 AND entryorguid > 0 AND action_param1 > 0 AND ((event_type = 70 AND action_type = 33) "
+        "OR (event_type IN (64, 70) AND action_type IN (12, 15, 26))) "
+        "UNION SELECT DISTINCT s.entryorguid, t.action_param1, 33 FROM smart_scripts s "
+        "JOIN smart_scripts t ON t.source_type = 9 AND t.action_type = 33 AND t.action_param1 > 0 "
+        "AND t.entryorguid IN (s.action_param1, s.action_param2, s.action_param3, s.action_param4, s.action_param5, s.action_param6) "
+        "WHERE s.source_type = 1 AND s.entryorguid > 0 AND s.event_type IN (64, 70) AND s.action_type IN (80, 87, 88)"))
+    {
+        do
+        {
+            Field* f = result->Fetch();
+            if (f[2].GetUInt8() == 15 || f[2].GetUInt8() == 26)
+            {
+                // the use completes a quest without objectives
+                Quest const* quest = sObjectMgr->GetQuestTemplate(f[1].GetUInt32());
+                if (quest && quest->GetObjectives().empty())
+                {
+                    _questEventObjects[f[1].GetUInt32()].push_back(uint32(f[0].GetInt32()));
+                    goEntries.insert(uint32(f[0].GetInt32()));
+                }
+                continue;
+            }
+            if (f[2].GetUInt8() == 12 && _creatureSpawns.count(f[1].GetUInt32()))
+                continue;
+            uint32 const go = uint32(f[0].GetInt32());
+            _creditObjects[f[1].GetUInt32()].push_back(go);
+            goEntries.insert(go);
+        } while (result->NextRow());
+    }
+    // Runeforging: Preparation For Battle (12842) is done at a Runeforge of Acherus
+    _questEventObjects[QUEST_DK_RUNEFORGING].push_back(GO_ACHERUS_RUNEFORGE);
+    goEntries.insert(GO_ACHERUS_RUNEFORGE);
+    // The Endless Hunger (12848) - an Acherus Soul Prison (C++ script) sets the Unworthy Initiate free
+    for (uint32 prison = 191577; prison <= 191590; ++prison)
+        if (prison != 191578 && prison != 191579)
+        {
+            _creditObjects[NPC_UNWORTHY_INITIATE].push_back(prison);
+            goEntries.insert(prison);
+        }
+    // objects whose own spell gives the credit (a goober: data10, a spell caster: data0)
+    for (auto const& gt : *sObjectMgr->GetGameObjectTemplates())
+    {
+        uint32 spell = 0;
+        if (gt.second.type == GAMEOBJECT_TYPE_GOOBER)
+            spell = gt.second.raw.data[10];
+        else if (gt.second.type == GAMEOBJECT_TYPE_SPELLCASTER)
+            spell = gt.second.raw.data[0];
+        if (!spell)
+            continue;
+        std::vector<uint32> chain{ spell };
+        for (size_t n = 0; n < chain.size() && n < 4; ++n)
+            if (SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(chain[n]))
+                for (uint8 e = 0; e < MAX_SPELL_EFFECTS; ++e)
+                {
+                    // (or summons the creature to kill, one without a spawn of its own)
+                    bool const summon = spellInfo->Effects[e].Effect == SPELL_EFFECT_SUMMON && spellInfo->Effects[e].MiscValue > 0
+                        && !_creatureSpawns.count(uint32(spellInfo->Effects[e].MiscValue));
+                    if (((spellInfo->Effects[e].Effect == SPELL_EFFECT_KILL_CREDIT || spellInfo->Effects[e].Effect == SPELL_EFFECT_KILL_CREDIT2)
+                        && spellInfo->Effects[e].MiscValue > 0) || summon)
+                    {
+                        auto& list = _creditObjects[uint32(spellInfo->Effects[e].MiscValue)];
+                        if (std::find(list.begin(), list.end(), gt.first) == list.end())
+                            list.push_back(gt.first);
+                        goEntries.insert(gt.first);
+                    }
+                    if (spellInfo->Effects[e].TriggerSpell)
+                        chain.push_back(spellInfo->Effects[e].TriggerSpell);
+                }
+    }
+    if (QueryResult result = WorldDatabase.Query("SELECT DISTINCT id FROM gameobject_questender"))
+    {
+        do
+        {
+            goEntries.insert(result->Fetch()[0].GetUInt32());
+        } while (result->NextRow());
+    }
+    std::vector<uint32> goList(goEntries.begin(), goEntries.end());
+    uint32 goSpawnCount = 0;
+    std::string const equipChestIds = equipChests.empty() ? std::string("0") : JoinIds(equipChests, 0, equipChests.size());
+    BL_LOG_INFO("playerbots", "BotLife: {} credits for equipping an item, {} chests with such an item", _equipCredits.size(), equipChests.size());
+    for (size_t from = 0; from < goList.size(); from += 1000)
+    {
+        size_t to = std::min(goList.size(), from + 1000);
+        // every phase mask, not only phase 1: a quest moves the player into the phase of its objects
+        if (QueryResult result = WorldDatabase.Query(BL_SQL("SELECT guid, id, map, zoneId, position_x, position_y, position_z, phaseMask, "
+            "id IN ({}) FROM gameobject WHERE ((phaseId = 0 AND phaseGroup = 0) OR id IN ({})) AND id IN ({})",
+            equipChestIds, equipChestIds, JoinIds(goList, from, to))))   // equip chests in any phase
+        {
+            do
+            {
+                Field* f = result->Fetch();
+                if (eventObjects.count(f[0].GetUInt32()))
+                    continue;
+                BotLifeSpawn s;
+                s.entry = f[1].GetUInt32();
+                s.map = f[2].GetUInt16();
+                s.zone = uint16(f[3].GetUInt32());
+                s.x = f[4].GetFloat();
+                s.y = f[5].GetFloat();
+                s.z = f[6].GetFloat();
+                MapEntry const* me = sMapStore.LookupEntry(s.map);
+                if (!me || me->Instanceable())
+                    continue;
+                s.go = true;
+                s.phaseMask = f[8].GetBool() ? 0xFFFFFFFF : f[7].GetUInt32();
+                _goSpawns[s.entry].push_back(s);
+                ++goSpawnCount;
+                if (goGiverEntries.count(s.entry))
+                    _questGivers[s.map].push_back(s);
+            } while (result->NextRow());
+        }
+    }
+
+    // --- area triggers that give the explore credit of a quest (open world only)
+    _questTriggers.clear();
+    if (QueryResult result = WorldDatabase.Query("SELECT id, quest FROM areatrigger_involvedrelation"))
+    {
+        do
+        {
+            Field* f = result->Fetch();
+            AreaTriggerEntry const* at = sAreaTriggerStore.LookupEntry(f[0].GetUInt32());
+            MapEntry const* me = at ? sMapStore.LookupEntry(at->ContinentID) : nullptr;
+            if (!me || me->Instanceable())
+                continue;
+            BotLifeSpawn s;
+            s.entry = at->ID;
+            s.map = uint16(at->ContinentID);
+            s.x = at->Pos.X;
+            s.y = at->Pos.Y;
+            s.z = at->Pos.Z;
+            _questTriggers[f[1].GetUInt32()].push_back(s);
+        } while (result->NextRow());
+    }
+    // quests whose credit comes from a scripted area trigger: listed by hand
+    if (QueryResult result = WorldDatabase.Query("SELECT areatrigger, quest FROM botlife_quest_triggers"))
+    {
+        do
+        {
+            Field* f = result->Fetch();
+            AreaTriggerEntry const* at = sAreaTriggerStore.LookupEntry(f[0].GetUInt32());
+            MapEntry const* me = at ? sMapStore.LookupEntry(at->ContinentID) : nullptr;
+            if (!me || me->Instanceable())
+                continue;
+            BotLifeSpawn s;
+            s.entry = at->ID;
+            s.map = uint16(at->ContinentID);
+            s.x = at->Pos.X;
+            s.y = at->Pos.Y;
+            s.z = at->Pos.Z;
+            _questTriggers[f[1].GetUInt32()].push_back(s);
+        } while (result->NextRow());
+    }
+
+    // --- creatures that give a kill credit when a spell hits them, when they are talked to or clicked, when a player
+    // comes near or while they are fought (SmartAI: event 8 spell hit, 62 gossip select, 64 gossip hello, 73 spell
+    // click, 10 line of sight, 2 health percentage -> a credit)
+    // the credit can sit in the event itself, in its linked events, in a timed action list (actions
+    // 80, 87, 88) or in a spell the script casts (actions 11, 85, 86, 134)
+    _creditSources.clear();
+    _itemTalkSources.clear();
+    // gossip NPCs where talking can do something - the others with a kill objective are fought
+    _gossipTalk.clear();
+    if (QueryResult result = WorldDatabase.Query("SELECT ct.entry FROM creature_template ct WHERE (ct.npcflag & 1) <> 0 AND ("
+        "ct.ScriptName <> '' OR (ct.gossip_menu_id <> 0 AND EXISTS (SELECT 1 FROM gossip_menu_option g WHERE g.MenuID = ct.gossip_menu_id)) "
+        "OR EXISTS (SELECT 1 FROM smart_scripts s WHERE s.source_type = 0 AND s.entryorguid = ct.entry AND s.event_type IN (62, 64)) "
+        "OR EXISTS (SELECT 1 FROM creature c JOIN smart_scripts s ON s.source_type = 0 AND s.entryorguid = -CAST(c.guid AS SIGNED) "
+        "WHERE c.id = ct.entry AND s.event_type IN (62, 64)))"))
+        do
+        {
+            _gossipTalk.insert(result->Fetch()[0].GetUInt32());
+        } while (result->NextRow());
+    BL_LOG_INFO("playerbots", "BotLife: {} gossip NPCs to talk to", _gossipTalk.size());
+    std::unordered_map<uint32, std::set<uint32>> deathSummons;   // summoned -> creatures whose death calls it
+    if (QueryResult result = WorldDatabase.Query("SELECT entryorguid, source_type, id, link, event_type, event_param1, action_type, action_param1, "
+        "action_param2, action_param3, action_param4, action_param5, action_param6, target_type, target_param1, target_param2 FROM smart_scripts "
+        "WHERE (source_type = 0 AND entryorguid > 0) OR source_type = 9 ORDER BY source_type, entryorguid, id"))
+    {
+        struct Row { uint32 link, event, param, action; uint32 a[6]; uint32 tt, tp1, tp2; };
+        std::unordered_map<uint32, std::map<uint32, Row>> scripts, lists;
+        do
+        {
+            Field* f = result->Fetch();
+            Row row{ f[3].GetUInt16(), f[4].GetUInt8(), f[5].GetUInt32(), f[6].GetUInt8(),
+                { f[7].GetUInt32(), f[8].GetUInt32(), f[9].GetUInt32(), f[10].GetUInt32(), f[11].GetUInt32(), f[12].GetUInt32() },
+                f[13].GetUInt8(), f[14].GetUInt32(), f[15].GetUInt32() };
+            (f[1].GetUInt8() == 9 ? lists : scripts)[uint32(f[0].GetInt32())][f[2].GetUInt16()] = row;
+        } while (result->NextRow());
+
+        // the credits a spell gives, itself or through the spells it triggers
+        auto spellCredits = [](uint32 spell, std::set<uint32>& out)
+        {
+            std::vector<uint32> chain{ spell };
+            for (size_t n = 0; n < chain.size() && n < 6; ++n)
+                if (SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(chain[n]))
+                    for (uint8 e = 0; e < MAX_SPELL_EFFECTS; ++e)
+                    {
+                        if (spellInfo->Effects[e].Effect == SPELL_EFFECT_KILL_CREDIT || spellInfo->Effects[e].Effect == SPELL_EFFECT_KILL_CREDIT2)
+                            out.insert(uint32(spellInfo->Effects[e].MiscValue));
+                        if (spellInfo->Effects[e].TriggerSpell)
+                            chain.push_back(spellInfo->Effects[e].TriggerSpell);
+                    }
+        };
+        // the items a row hands out (add item, or a spell that creates one) - collected
+        // while this is set
+        std::set<uint32>* rowItems = nullptr;
+        auto spellItems = [](uint32 spell, std::set<uint32>& out)
+        {
+            std::vector<uint32> chain{ spell };
+            for (size_t n = 0; n < chain.size() && n < 4; ++n)
+                if (SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(chain[n]))
+                    for (uint8 e = 0; e < MAX_SPELL_EFFECTS; ++e)
+                    {
+                        if ((spellInfo->Effects[e].Effect == SPELL_EFFECT_CREATE_ITEM || spellInfo->Effects[e].Effect == SPELL_EFFECT_CREATE_ITEM_2)
+                            && spellInfo->Effects[e].ItemType)
+                            out.insert(spellInfo->Effects[e].ItemType);
+                        if (spellInfo->Effects[e].TriggerSpell)
+                            chain.push_back(spellInfo->Effects[e].TriggerSpell);
+                    }
+        };
+        // the credits one script row gives
+        auto rowCredits = [&](auto&& self, Row const& row, std::set<uint32>& out, uint8 depth, std::set<uint32>* summons,
+            std::set<uint32>* quests) -> void
+        {
+            switch (row.action)
+            {
+                case 15:    // quest done: area explored or event happens
+                case 26:    // the same for the group
+                    if (quests && row.a[0])
+                        quests->insert(row.a[0]);
+                    break;
+                case 33:    // kill credit
+                    if (row.a[0])
+                        out.insert(row.a[0]);
+                    break;
+                case 12:    // summon creature
+                    if (summons && row.a[0])
+                        summons->insert(row.a[0]);
+                    break;
+                case 56:    // add item
+                    if (rowItems && row.a[0])
+                        rowItems->insert(row.a[0]);
+                    break;
+                case 11:    // cast
+                case 85:    // invoker cast
+                case 86:    // cross cast
+                case 134:
+                    spellCredits(row.a[0], out);
+                    if (rowItems)
+                        spellItems(row.a[0], *rowItems);
+                    break;
+                case 80:    // timed action list
+                case 87:    // one of up to six lists
+                case 88:    // one of a range of lists
+                {
+                    if (depth >= 3)
+                        break;
+                    std::vector<uint32> ids;
+                    if (row.action == 80)
+                        ids.push_back(row.a[0]);
+                    else if (row.action == 87)
+                    {
+                        for (uint32 id : row.a)
+                            if (id)
+                                ids.push_back(id);
+                    }
+                    else
+                        for (uint32 id = row.a[0]; id && id <= row.a[1] && id < row.a[0] + 20; ++id)
+                            ids.push_back(id);
+                    for (uint32 id : ids)
+                    {
+                        auto list = lists.find(id);
+                        if (list != lists.end())
+                            for (auto const& listRow : list->second)
+                                self(self, listRow.second, out, uint8(depth + 1), summons, quests);
+                    }
+                    break;
+                }
+                default:
+                    break;
+            }
+        };
+
+        for (auto const& sc : scripts)
+        {
+            if (!_creatureSpawns.count(sc.first))
+                continue;
+            CreatureTemplate const* ct = sObjectMgr->GetCreatureTemplate(sc.first);
+            FactionTemplateEntry const* ft = ct ? sFactionTemplateStore.LookupEntry(ct->faction) : nullptr;
+            for (auto const& start : sc.second)
+            {
+                uint32 const event = start.second.event;
+                // a timer that credits every player within a range: stand near the NPC
+                if ((event == 1 || event == 60) && start.second.action == 33 && start.second.a[0]
+                    && (start.second.tt == 17 || start.second.tt == 18))
+                {
+                    uint32 const range = start.second.tt == 17 ? start.second.tp2 : start.second.tp1;
+                    if (range)
+                    {
+                        auto& list = _creditSources[start.second.a[0]];
+                        if (std::none_of(list.begin(), list.end(), [&](BotLifeCreditSource const& s) { return s.creature == sc.first && s.visit > 0.0f; }))
+                        {
+                            BotLifeCreditSource src;
+                            src.creature = sc.first;
+                            src.visit = float(range);
+                            list.push_back(src);
+                        }
+                    }
+                    continue;
+                }
+                // an objective item it hands out after a talk, a click or a spell on it
+                if (event == 62 || event == 64 || event == 73 || (event == 8 && start.second.param))
+                {
+                    std::set<uint32> ignored, items;
+                    rowItems = &items;
+                    Row const* row = &start.second;
+                    for (uint8 depth = 0; row && depth < 10; ++depth)
+                    {
+                        rowCredits(rowCredits, *row, ignored, 0, nullptr, nullptr);
+                        auto next = row->link ? sc.second.find(row->link) : sc.second.end();
+                        row = next != sc.second.end() && next->second.event == 61 ? &next->second : nullptr;
+                    }
+                    rowItems = nullptr;
+                    for (uint32 item : items)
+                    {
+                        if (!itemSet.count(item))
+                            continue;   // not an objective item (nor a tool)
+                        BotLifeCreditSource src;
+                        src.creature = sc.first;
+                        if (event == 73)
+                            src.click = true;
+                        else if (event == 8)
+                            src.spell = start.second.param;
+                        else if (!ct || !(ct->npcflag & UNIT_NPC_FLAG_GOSSIP))
+                            continue;
+                        auto& list = _itemTalkSources[item];
+                        if (std::none_of(list.begin(), list.end(), [&](BotLifeCreditSource const& s)
+                            { return s.creature == src.creature && s.spell == src.spell && s.click == src.click; }))
+                            list.push_back(src);
+                    }
+                }
+                // a creature its death calls up
+                if (event == 6)
+                {
+                    std::set<uint32> ignored, summons;
+                    Row const* row = &start.second;
+                    for (uint8 depth = 0; row && depth < 10; ++depth)
+                    {
+                        rowCredits(rowCredits, *row, ignored, 0, &summons, nullptr);
+                        auto next = row->link ? sc.second.find(row->link) : sc.second.end();
+                        row = next != sc.second.end() && next->second.event == 61 ? &next->second : nullptr;
+                    }
+                    for (uint32 summoned : summons)
+                        if (!_creatureSpawns.count(summoned))
+                            deathSummons[summoned].insert(sc.first);
+                }
+                // the event that completes a quest without objectives: a talk (or the walk it
+                // starts), a click, a kill, a spell on the NPC, coming near a friendly one
+                if (event == 62 || event == 64 || event == 73 || event == 6 || event == 10 || event == 40 || event == 58
+                    || (event == 8 && start.second.param))
+                {
+                    std::set<uint32> ignored, quests;
+                    Row const* row = &start.second;
+                    for (uint8 depth = 0; row && depth < 10; ++depth)
+                    {
+                        rowCredits(rowCredits, *row, ignored, 0, nullptr, &quests);
+                        auto next = row->link ? sc.second.find(row->link) : sc.second.end();
+                        row = next != sc.second.end() && next->second.event == 61 ? &next->second : nullptr;
+                    }
+                    bool const gossip = ct && (ct->npcflag & UNIT_NPC_FLAG_GOSSIP) && std::any_of(sc.second.begin(), sc.second.end(),
+                        [](auto const& r) { return r.second.event == 62 || r.second.event == 64; });
+                    for (uint32 questId : quests)
+                    {
+                        Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
+                        if (!quest || !quest->GetObjectives().empty())
+                            continue;
+                        BotLifeCreditSource src;
+                        src.creature = sc.first;
+                        if (event == 73)
+                            src.click = true;
+                        else if (event == 6)
+                            src.fight = true;
+                        else if (event == 8)
+                            src.spell = start.second.param;
+                        else if (event == 10)
+                        {
+                            if (!ft || ft->IsHostileToPlayers())
+                                continue;
+                            src.visit = 10.0f;
+                        }
+                        else if ((event == 40 || event == 58)
+                            && std::any_of(sc.second.begin(), sc.second.end(), [](auto const& r) { return r.second.event == 19; }))
+                        {
+                            src.visit = 10.0f;   // (an escort the quest starts - walk along)
+                            src.follow = true;
+                        }
+                        else if (!gossip)
+                            continue;
+                        auto& list = _questEventSources[questId];
+                        if (std::none_of(list.begin(), list.end(), [&](BotLifeCreditSource const& s)
+                            { return s.creature == src.creature && s.spell == src.spell && s.fight == src.fight && s.click == src.click && s.visit == src.visit; }))
+                            list.push_back(src);
+                    }
+                }
+                // the credit creature is summoned - after a talk (or on the walk the talk
+                // starts), on accepting the quest, or when a spell hits the summoner. A summoned creature that has
+                // spawns of its own is fought where it stands.
+                if (event == 62 || event == 64 || event == 19 || event == 40 || event == 58 || (event == 8 && start.second.param))
+                {
+                    std::set<uint32> ignored, summons;
+                    Row const* row = &start.second;
+                    for (uint8 depth = 0; row && depth < 10; ++depth)
+                    {
+                        rowCredits(rowCredits, *row, ignored, 0, &summons, nullptr);
+                        auto next = row->link ? sc.second.find(row->link) : sc.second.end();
+                        row = next != sc.second.end() && next->second.event == 61 ? &next->second : nullptr;
+                    }
+                    bool const gossip = ct && (ct->npcflag & UNIT_NPC_FLAG_GOSSIP) && std::any_of(sc.second.begin(), sc.second.end(),
+                        [](auto const& r) { return r.second.event == 62 || r.second.event == 64; });
+                    for (uint32 summoned : summons)
+                    {
+                        if (_creatureSpawns.count(summoned))
+                            continue;
+                        BotLifeCreditSource src;
+                        src.creature = sc.first;
+                        if (event == 19)
+                            src.visit = 10.0f;               // it comes when the quest is taken: stay near the giver
+                        else if (event == 8)
+                            src.spell = start.second.param;  // the spell that calls it
+                        else if (!gossip)
+                            continue;                        // a walk nobody starts with a talk
+                        auto& list = _creditSources[summoned];
+                        if (std::none_of(list.begin(), list.end(), [&](BotLifeCreditSource const& s)
+                            { return s.creature == src.creature && s.spell == src.spell && s.visit == src.visit && !s.fight; }))
+                            list.push_back(src);
+                    }
+                }
+                if (event != 8 && event != 62 && event != 64 && event != 73 && event != 10 && event != 2 && event != 6 && event != 4
+                    && event != 19)
+                    continue;   // (6 death and 4 aggro - a fight as well; 19 quest accept)
+                bool const fight = event == 2 || event == 6 || event == 4;
+                if (event == 8 && !start.second.param)
+                    continue;   // any spell: nothing to aim for
+                // a player who comes near: only a creature that leaves him alone
+                if (event == 10 && (!ft || ft->IsHostileToPlayers()))
+                    continue;
+                // a fight to a health percentage: a creature a player can attack. A friendly faction counts as well: a
+                // sparring partner turns hostile through an aura of the quest (the trainees of
+                // the Wandering Isle) - whether the bot can attack shows on the spot.
+                if (fight && (!ct || (ct->unit_flags & (UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE | UNIT_FLAG_IMMUNE_TO_PC))))
+                    continue;
+                std::set<uint32> credits, selfAuras;
+                Row const* row = &start.second;
+                for (uint8 depth = 0; row && depth < 10; ++depth)
+                {
+                    rowCredits(rowCredits, *row, credits, 0, nullptr, nullptr);
+                    // a spell hit that makes the creature put an aura on itself (action 11, target self)
+                    if (event == 8 && row->action == 11 && row->tt == 1 && row->a[0])
+                        selfAuras.insert(row->a[0]);
+                    auto next = row->link ? sc.second.find(row->link) : sc.second.end();
+                    row = next != sc.second.end() && next->second.event == 61 ? &next->second : nullptr;
+                }
+                // ... and the same creature gives the credit once it has that aura (event 23): the spell is the way to it
+                for (uint32 aura : selfAuras)
+                    for (auto const& other : sc.second)
+                    {
+                        if (other.second.event != 23 || other.second.param != aura)
+                            continue;
+                        Row const* auraRow = &other.second;
+                        for (uint8 depth = 0; auraRow && depth < 10; ++depth)
+                        {
+                            rowCredits(rowCredits, *auraRow, credits, 0, nullptr, nullptr);
+                            auto next = auraRow->link ? sc.second.find(auraRow->link) : sc.second.end();
+                            auraRow = next != sc.second.end() && next->second.event == 61 ? &next->second : nullptr;
+                        }
+                    }
+                uint32 const spell = event == 8 ? start.second.param : 0;
+                for (uint32 credit : credits)
+                {
+                    auto& list = _creditSources[credit];
+                    BotLifeCreditSource src{ sc.first, spell, fight };
+                    if (event == 19)
+                        src.visit = 10.0f;   // (it comes after the quest is taken - stay near the giver)
+                    if (std::none_of(list.begin(), list.end(), [&](BotLifeCreditSource const& s)
+                        { return s.creature == src.creature && s.spell == src.spell && s.fight == src.fight && s.visit == src.visit; }))
+                        list.push_back(src);
+                }
+            }
+        }
+    }
+
+    // the same from the script of one spawn (a launcher): its entry stands in for it
+    if (QueryResult result = WorldDatabase.Query("SELECT DISTINCT c.id, s.event_type, s.action_param1 FROM smart_scripts s "
+        "JOIN creature c ON c.guid = -s.entryorguid WHERE s.source_type = 0 AND s.entryorguid < 0 AND s.action_type IN (15, 26) "
+        "AND s.event_type IN (62, 64, 73) AND s.action_param1 > 0"))
+    {
+        do
+        {
+            Field* f = result->Fetch();
+            uint32 const entry = f[0].GetUInt32(), event = f[1].GetUInt8(), questId = f[2].GetUInt32();
+            Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
+            CreatureTemplate const* ct = sObjectMgr->GetCreatureTemplate(entry);
+            if (!quest || !quest->GetObjectives().empty() || !ct || !_creatureSpawns.count(entry))
+                continue;
+            BotLifeCreditSource src;
+            src.creature = entry;
+            if (event == 73)
+                src.click = true;
+            else if (!(ct->npcflag & UNIT_NPC_FLAG_GOSSIP))
+                continue;
+            auto& list = _questEventSources[questId];
+            if (std::none_of(list.begin(), list.end(), [&](BotLifeCreditSource const& s) { return s.creature == entry && s.click == src.click; }))
+                list.push_back(src);
+        } while (result->NextRow());
+    }
+    // quests an event completes that the data alone does not show (the conversation in
+    // Mortwake's Tower: Secrets of the Tower) - botlife_quest_hint: stand within `visit` yards of this NPC
+    PlayerbotsDatabase.DirectExecute("CREATE TABLE IF NOT EXISTS botlife_quest_hint (quest INT UNSIGNED NOT NULL, creature INT UNSIGNED NOT NULL, "
+        "visit FLOAT NOT NULL DEFAULT 10, comment VARCHAR(160) NOT NULL DEFAULT '', follow TINYINT UNSIGNED NOT NULL DEFAULT 0, PRIMARY KEY (quest, creature))");
+    if (QueryResult result = PlayerbotsDatabase.Query("SELECT quest, creature, visit, follow FROM botlife_quest_hint"))
+    {
+        do
+        {
+            Field* f = result->Fetch();
+            uint32 const questId = f[0].GetUInt32(), creature = f[1].GetUInt32();
+            if (!_creatureSpawns.count(creature))
+                continue;
+            BotLifeCreditSource src;
+            src.creature = creature;
+            src.visit = std::max(f[2].GetFloat(), 3.0f);
+            src.follow = f[3].GetUInt8() != 0;   // (an escort)
+            _questEventSources[questId].push_back(src);
+        } while (result->NextRow());
+    }
+    BL_LOG_INFO("playerbots", "BotLife: {} quests without objectives an NPC completes, {} an object", _questEventSources.size(), _questEventObjects.size());
+    // what a creature drops or credits that only the death of another calls up: fight that
+    // other one (the summoned creature itself is taken when it shows up - it is a target of the objective)
+    for (auto const& ds : deathSummons)
+    {
+        for (auto& source : _itemCreatureSources)
+            if (std::find(source.second.begin(), source.second.end(), ds.first) != source.second.end())
+                for (uint32 summoner : ds.second)
+                    if (std::find(source.second.begin(), source.second.end(), summoner) == source.second.end())
+                        source.second.push_back(summoner);
+        auto& list = _creditSources[ds.first];
+        for (uint32 summoner : ds.second)
+            if (std::none_of(list.begin(), list.end(), [&](BotLifeCreditSource const& s) { return s.creature == summoner && s.fight; }))
+                list.push_back(BotLifeCreditSource{ summoner, 0, true });
+    }
+    BL_LOG_INFO("playerbots", "BotLife: {} creatures without a spawn that the death of another calls up", deathSummons.size());
+    // the caravan rides: the credit comes at the end of a ride that starts with a word to the caravan
+    // master (Halga Bloodeye, Rocco Whipshank). The ride is in a C++ script, so nothing in the data points at them.
+    // and the Mor'shan caravan: Rocco Whipshank at the Crossroads, Nagala Whipshank at Dreadmist camp
+    for (auto const& ride : { std::pair<uint32, uint32>{ 53613, 34258 }, std::pair<uint32, uint32>{ 65892, 34578 },
+                              std::pair<uint32, uint32>{ 52445, 52220 }, std::pair<uint32, uint32>{ 52303, 52220 },
+                              std::pair<uint32, uint32>{ 52505, 52207 }, std::pair<uint32, uint32>{ 52326, 52207 } })
+    {
+        auto& list = _creditSources[ride.first];
+        if (std::none_of(list.begin(), list.end(), [&](BotLifeCreditSource const& src) { return src.creature == ride.second; }))
+            list.push_back(BotLifeCreditSource{ ride.second, 0 });
+    }
+    // credits a C++ script gives for a spell of the player himself (a racial: Gift of the Naaru on the
+    // Draenei Survivors). Nothing in the data tells which spell, so a table does: botlife_credit_hint.
+    PlayerbotsDatabase.DirectExecute("CREATE TABLE IF NOT EXISTS botlife_credit_hint (credit INT UNSIGNED NOT NULL, creature INT UNSIGNED NOT NULL, "
+        "spell INT UNSIGNED NOT NULL, comment VARCHAR(160) NOT NULL DEFAULT '', PRIMARY KEY (credit, creature, spell))");
+    // a credit that comes from a scene near a creature (A Daughter's Embrace: the scene at High Priest
+    // Benedictus Voss) is not had by fighting it - the bot killed him and got nothing. The column visit is the range to stand in.
+    if (!PlayerbotsDatabase.Query("SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() "
+        "AND table_name = 'botlife_credit_hint' AND column_name = 'visit'"))
+        PlayerbotsDatabase.DirectExecute("ALTER TABLE botlife_credit_hint ADD COLUMN visit FLOAT NOT NULL DEFAULT 0 AFTER spell");
+    if (QueryResult result = PlayerbotsDatabase.Query("SELECT credit, creature, spell, visit FROM botlife_credit_hint"))
+    {
+        do
+        {
+            Field* f = result->Fetch();
+            uint32 const credit = f[0].GetUInt32(), creature = f[1].GetUInt32(), spell = f[2].GetUInt32();
+            float const visit = f[3].GetFloat();
+            if (!_creatureSpawns.count(creature))
+                continue;
+            auto& list = _creditSources[credit];
+            if (visit > 0.0f)
+            {
+                // the only way to this credit: what the data made of the creature (a fight) goes
+                list.erase(std::remove_if(list.begin(), list.end(), [&](BotLifeCreditSource const& s) { return s.creature == creature; }), list.end());
+                BotLifeCreditSource src;
+                src.creature = creature;
+                src.visit = std::max(visit, 3.0f);
+                list.push_back(src);
+            }
+            else if (std::none_of(list.begin(), list.end(), [&](BotLifeCreditSource const& s) { return s.creature == creature && s.spell == spell; }))
+                list.push_back(BotLifeCreditSource{ creature, spell });
+        } while (result->NextRow());
+    }
+
+    // --- quest items to use on a creature: the spell of the item a quest hands out gives the kill credit
+    {
+        // creatures the conditions of a spell name: its target (31, unit entry) or one that has to be near (29)
+        // creatures that feed a helper - SmartAI "set data" on the helper's entry
+        std::unordered_map<uint32, std::set<uint32>> helperFeeders;
+        if (QueryResult result = WorldDatabase.Query("SELECT entryorguid, target_param1 FROM smart_scripts "
+            "WHERE source_type = 0 AND entryorguid > 0 AND action_type = 45 AND target_type IN (11, 19)"))
+        {
+            do
+            {
+                Field* f = result->Fetch();
+                helperFeeders[f[1].GetUInt32()].insert(uint32(f[0].GetInt32()));
+            } while (result->NextRow());
+        }
+        // creatures a spell hit makes summon another (SmartAI spell hit -> summon, or an
+        // action list that summons): spell -> (the creature hit, the creature summoned)
+        std::unordered_map<uint32, std::vector<std::pair<uint32, uint32>>> spellHitSummons;
+        if (QueryResult result = WorldDatabase.Query("SELECT s.entryorguid, s.event_param1, IF(s.action_type = 12, s.action_param1, l.action_param1) "
+            "FROM smart_scripts s LEFT JOIN smart_scripts l ON s.action_type = 80 AND l.source_type = 9 AND l.entryorguid = s.action_param1 "
+            "AND l.action_type = 12 WHERE s.source_type = 0 AND s.entryorguid > 0 AND s.event_type = 8 AND s.event_param1 > 0 "
+            "AND (s.action_type = 12 OR l.action_type = 12)"))
+        {
+            do
+            {
+                Field* f = result->Fetch();
+                if (uint32 summoned = f[2].GetUInt32())
+                    spellHitSummons[f[1].GetUInt32()].emplace_back(uint32(f[0].GetInt32()), summoned);
+            } while (result->NextRow());
+        }
+        // creatures that give a kill credit when a spell hits them (SmartAI spell hit ->
+        // kill credit, directly or in an action list): spell -> (the creature hit, the credit)
+        std::unordered_map<uint32, std::vector<std::pair<uint32, uint32>>> spellHitCredits;
+        if (QueryResult result = WorldDatabase.Query("SELECT s.entryorguid, s.event_param1, IF(s.action_type = 33, s.action_param1, l.action_param1) "
+            "FROM smart_scripts s LEFT JOIN smart_scripts l ON s.action_type = 80 AND l.source_type = 9 AND l.entryorguid = s.action_param1 "
+            "AND l.action_type = 33 WHERE s.source_type = 0 AND s.entryorguid > 0 AND s.event_type = 8 AND s.event_param1 > 0 "
+            "AND (s.action_type = 33 OR l.action_type = 33)"))
+        {
+            do
+            {
+                Field* f = result->Fetch();
+                if (uint32 credit = f[2].GetUInt32())
+                    spellHitCredits[f[1].GetUInt32()].emplace_back(uint32(f[0].GetInt32()), credit);
+            } while (result->NextRow());
+        }
+        // creatures whose script gives a kill credit at any point - the credit may come a few steps
+        // after the hit (Horrid Abomination: keg placed, a line of text, then the credit): creature -> its credits
+        std::unordered_map<uint32, std::set<uint32>> scriptCredits;
+        if (QueryResult result = WorldDatabase.Query("SELECT entryorguid, action_param1 FROM smart_scripts WHERE source_type = 0 AND entryorguid > 0 "
+            "AND action_type = 33 AND action_param1 > 0"))
+        {
+            do
+            {
+                Field* f = result->Fetch();
+                scriptCredits[uint32(f[0].GetInt32())].insert(f[1].GetUInt32());
+            } while (result->NextRow());
+        }
+        // ... and the kill credit spells its script casts (Swiftclaw: Raptor Lasso Credit)
+        if (QueryResult result = WorldDatabase.Query("SELECT entryorguid, action_param1 FROM smart_scripts WHERE source_type = 0 AND entryorguid > 0 "
+            "AND action_type IN (11, 85, 86) AND action_param1 > 0"))
+        {
+            do
+            {
+                Field* f = result->Fetch();
+                if (SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(f[1].GetUInt32()))
+                    for (uint8 e = 0; e < MAX_SPELL_EFFECTS; ++e)
+                        if ((spellInfo->Effects[e].Effect == SPELL_EFFECT_KILL_CREDIT || spellInfo->Effects[e].Effect == SPELL_EFFECT_KILL_CREDIT2)
+                            && spellInfo->Effects[e].MiscValue > 0)
+                            scriptCredits[uint32(f[0].GetInt32())].insert(uint32(spellInfo->Effects[e].MiscValue));
+            } while (result->NextRow());
+        }
+        // a defence event the quest giver starts at 'quest accepted': what it summons (directly or in the
+        // action list it runs) stands at the giver, and when the giver's own script gives the credit of an objective of that quest,
+        // fighting the summoned creatures is a way to get it (It's Raid Night Every Night: Frostmane Raiders at Sergeant Flinthammer)
+        {
+            uint32 acceptEvents = 0;
+            if (QueryResult result = WorldDatabase.Query("SELECT s.entryorguid, s.event_param1, IF(s.action_type = 12, s.action_param1, l.action_param1) "
+                "FROM smart_scripts s LEFT JOIN smart_scripts l ON s.action_type = 80 AND l.source_type = 9 AND l.entryorguid = s.action_param1 "
+                "AND l.action_type = 12 WHERE s.source_type = 0 AND s.entryorguid > 0 AND s.event_type = 19 AND s.event_param1 > 0 "
+                "AND (s.action_type = 12 OR l.action_type = 12)"))
+            {
+                do
+                {
+                    Field* f = result->Fetch();
+                    uint32 const giver = uint32(f[0].GetInt32());
+                    uint32 const summoned = f[2].GetUInt32();
+                    Quest const* quest = sObjectMgr->GetQuestTemplate(f[1].GetUInt32());
+                    auto gs = _creatureSpawns.find(giver);
+                    auto sc = scriptCredits.find(giver);
+                    if (!summoned || !quest || gs == _creatureSpawns.end() || gs->second.empty() || sc == scriptCredits.end())
+                        continue;
+                    bool linked = false;
+                    for (QuestObjective const& obj : quest->GetObjectives())
+                    {
+                        if (obj.Type != QUEST_OBJECTIVE_MONSTER || !sc->second.count(uint32(obj.ObjectID)))
+                            continue;
+                        auto& list = _killCreditSources[uint32(obj.ObjectID)];
+                        if (std::find(list.begin(), list.end(), summoned) == list.end())
+                            list.push_back(summoned);
+                        linked = true;
+                    }
+                    if (!linked)
+                        continue;
+                    if (!_creatureSpawns.count(summoned))
+                    {
+                        BotLifeSpawn s = gs->second.front();
+                        s.entry = summoned;
+                        _creatureSpawns[summoned].push_back(s);
+                    }
+                    ++acceptEvents;
+                } while (result->NextRow());
+            }
+            BL_LOG_INFO("playerbots", "BotLife: {} creatures of defence events a quest giver starts at accept", acceptEvents);
+        }
+        // a kill credit for a text emote at the creature (Rams on the Lam: /whistle at a Stolen Ram)
+        if (QueryResult result = WorldDatabase.Query("SELECT entryorguid, event_param1, action_param1 FROM smart_scripts WHERE source_type = 0 AND entryorguid > 0 "
+            "AND event_type = 22 AND event_param1 > 0 AND action_type = 33 AND action_param1 > 0 AND target_type = 7"))
+        {
+            do
+            {
+                Field* f = result->Fetch();
+                uint32 const creature = uint32(f[0].GetInt32());
+                if (!_creatureSpawns.count(creature))
+                    continue;
+                BotLifeCreditSource src;
+                src.creature = creature;
+                src.emote = f[1].GetUInt32();
+                _creditSources[f[2].GetUInt32()].push_back(src);
+            } while (result->NextRow());
+        }
+        // a credit given to whoever comes into the creature's line of sight (SmartAI OOC LOS -> kill credit to the invoker)
+        _approachCredits.clear();
+        if (QueryResult result = WorldDatabase.Query("SELECT entryorguid, action_param1 FROM smart_scripts WHERE source_type = 0 AND entryorguid > 0 "
+            "AND event_type = 10 AND action_type = 33 AND action_param1 > 0 AND target_type = 7"))
+        {
+            do
+            {
+                Field* f = result->Fetch();
+                _approachCredits[f[1].GetUInt32()].push_back(uint32(f[0].GetInt32()));
+            } while (result->NextRow());
+        }
+        // spells whose target has to be dead (condition 36 "alive", negated)
+        std::set<uint32> corpseSpells;
+        if (QueryResult result = WorldDatabase.Query("SELECT DISTINCT SourceEntry FROM conditions "
+            "WHERE SourceTypeOrReferenceId IN (13, 17) AND SourceEntry > 0 AND ConditionTypeOrReference = 36 AND NegativeCondition = 1"))
+        {
+            do
+            {
+                corpseSpells.insert(uint32(result->Fetch()[0].GetInt32()));
+            } while (result->NextRow());
+        }
+        std::unordered_map<uint32, std::vector<uint32>> spellTargets;
+        if (QueryResult result = WorldDatabase.Query("SELECT SourceEntry, ConditionTypeOrReference, ConditionValue1, ConditionValue2 FROM conditions "
+            "WHERE SourceTypeOrReferenceId IN (13, 17) AND SourceEntry > 0 AND NegativeCondition = 0 "
+            "AND ((ConditionTypeOrReference = 31 AND ConditionValue1 = 3) OR ConditionTypeOrReference = 29)"))
+        {
+            do
+            {
+                Field* f = result->Fetch();
+                uint32 const entry = f[1].GetInt32() == 31 ? f[3].GetUInt32() : f[2].GetUInt32();
+                if (entry)
+                    spellTargets[uint32(f[0].GetInt32())].push_back(entry);
+            } while (result->NextRow());
+        }
+        uint32 itemQuests = 0;
+        for (auto const& qp : sObjectMgr->GetQuestTemplates())
+        {
+            Quest const* quest = qp.second;
+            ItemTemplate const* proto = quest->GetSrcItemId() ? sObjectMgr->GetItemTemplate(quest->GetSrcItemId()) : nullptr;
+            if (!proto)
+                continue;
+            bool added = false;
+            for (uint8 i = 0; i < MAX_ITEM_PROTO_SPELLS; ++i)
+            {
+                if (proto->Spells[i].SpellId <= 0 || proto->Spells[i].SpellTrigger != ITEM_SPELLTRIGGER_ON_USE)
+                    continue;
+                uint32 const spell = uint32(proto->Spells[i].SpellId);
+                // the credits the spell gives, itself or through the spells it triggers
+                std::set<uint32> credits;
+                std::vector<uint32> chain{ spell };
+                for (size_t n = 0; n < chain.size() && n < 6; ++n)
+                    if (SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(chain[n]))
+                        for (uint8 e = 0; e < MAX_SPELL_EFFECTS; ++e)
+                        {
+                            if (spellInfo->Effects[e].Effect == SPELL_EFFECT_KILL_CREDIT || spellInfo->Effects[e].Effect == SPELL_EFFECT_KILL_CREDIT2)
+                                credits.insert(uint32(spellInfo->Effects[e].MiscValue));
+                            if (spellInfo->Effects[e].TriggerSpell)
+                                chain.push_back(spellInfo->Effects[e].TriggerSpell);
+                        }
+                // the item makes an objective item, or completes a quest without objectives
+                if (SpellInfo const* useInfo = sSpellMgr->GetSpellInfo(spell))
+                {
+                    std::set<uint32> made;
+                    bool completes = false;
+                    for (uint32 s : chain)
+                        if (SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(s))
+                            for (uint8 e = 0; e < MAX_SPELL_EFFECTS; ++e)
+                            {
+                                uint32 const effect = spellInfo->Effects[e].Effect;
+                                if (effect == SPELL_EFFECT_QUEST_COMPLETE && uint32(spellInfo->Effects[e].MiscValue) == quest->GetQuestId())
+                                    completes = true;
+                                if ((effect == SPELL_EFFECT_CREATE_ITEM || effect == SPELL_EFFECT_CREATE_ITEM_2) && spellInfo->Effects[e].ItemType)
+                                    made.insert(spellInfo->Effects[e].ItemType);
+                            }
+                    // the spell summons the credit creature of an objective (a helper)
+                    {
+                        std::set<uint32> summoned;
+                        for (uint32 s : chain)
+                            if (SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(s))
+                                for (uint8 e = 0; e < MAX_SPELL_EFFECTS; ++e)
+                                    if (spellInfo->Effects[e].Effect == SPELL_EFFECT_SUMMON && spellInfo->Effects[e].MiscValue > 0)
+                                        summoned.insert(uint32(spellInfo->Effects[e].MiscValue));
+                        for (QuestObjective const& obj : quest->GetObjectives())
+                        {
+                            if (obj.Type != QUEST_OBJECTIVE_MONSTER || !summoned.count(obj.ObjectID))
+                                continue;
+                            BotLifeQuestUse use;
+                            use.item = proto->ItemId;
+                            use.spell = spell;
+                            use.credit = obj.ObjectID;
+                            auto fd = helperFeeders.find(obj.ObjectID);
+                            if (fd != helperFeeders.end())
+                                for (uint32 feeder : fd->second)
+                                    if (_creatureSpawns.count(feeder))
+                                        use.creatures.push_back(feeder);
+                            bool usable = true;
+                            if (useInfo->RequiresSpellFocus)
+                            {
+                                auto fo = _focusObjects.find(useInfo->RequiresSpellFocus);
+                                if (fo != _focusObjects.end())
+                                    for (uint32 entry : fo->second)
+                                        if (_goSpawns.count(entry))
+                                            use.objects.push_back(entry);
+                                usable = !use.objects.empty();
+                            }
+                            else if (use.creatures.empty() && (useInfo->NeedsExplicitUnitTarget() || useInfo->AreaGroupId > 0))
+                                usable = false;   // a place or a target nothing in the data names
+                            if (usable)
+                                _questUse[quest->GetQuestId()].push_back(use);
+                        }
+                    }
+                    // the spell calls up a companion that is no objective (the Gilnean Mastiff of
+                    // From the Shadows): the bot uses the item again whenever its companion is gone, as a player does
+                    {
+                        std::set<uint32> objectiveMonsters;
+                        for (QuestObjective const& obj : quest->GetObjectives())
+                            if (obj.Type == QUEST_OBJECTIVE_MONSTER)
+                                objectiveMonsters.insert(uint32(obj.ObjectID));
+                        for (uint32 s : chain)
+                            if (SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(s))
+                                for (uint8 e = 0; e < MAX_SPELL_EFFECTS; ++e)
+                                {
+                                    if (spellInfo->Effects[e].Effect != SPELL_EFFECT_SUMMON || spellInfo->Effects[e].MiscValue <= 0)
+                                        continue;
+                                    uint32 const entry = uint32(spellInfo->Effects[e].MiscValue);
+                                    CreatureTemplate const* ct = sObjectMgr->GetCreatureTemplate(entry);
+                                    if (!ct || objectiveMonsters.count(entry) || objectiveMonsters.empty() || ct->type == CREATURE_TYPE_CRITTER)
+                                        continue;
+                                    BotLifeQuestUse use;
+                                    use.item = proto->ItemId;
+                                    use.spell = spell;
+                                    use.companion = entry;
+                                    _questUse[quest->GetQuestId()].push_back(use);
+                                    added = true;
+                                }
+                    }
+                    // the spell hits a creature that calls up the one dropping an objective item
+                    {
+                        auto hs = spellHitSummons.find(spell);
+                        if (hs != spellHitSummons.end())
+                            for (QuestObjective const& obj : quest->GetObjectives())
+                            {
+                                if (obj.Type != QUEST_OBJECTIVE_ITEM)
+                                    continue;
+                                auto drops = _itemCreatureSources.find(obj.ObjectID);
+                                if (drops == _itemCreatureSources.end())
+                                    continue;
+                                for (auto const& hit : hs->second)
+                                {
+                                    if (!_creatureSpawns.count(hit.first)
+                                        || std::find(drops->second.begin(), drops->second.end(), hit.second) == drops->second.end())
+                                        continue;
+                                    BotLifeQuestUse use;
+                                    use.item = proto->ItemId;
+                                    use.spell = spell;
+                                    use.makes = obj.ObjectID;
+                                    use.summoned = hit.second;
+                                    use.creatures.push_back(hit.first);
+                                    _questUse[quest->GetQuestId()].push_back(use);
+                                    added = true;
+                                }
+                            }
+                    }
+                    // the spell hits a creature that gives the credit of an objective
+                    for (QuestObjective const& obj : quest->GetObjectives())
+                    {
+                        if (obj.Type != QUEST_OBJECTIVE_MONSTER || credits.count(uint32(obj.ObjectID)))
+                            continue;
+                        BotLifeQuestUse use;
+                        use.item = proto->ItemId;
+                        use.spell = spell;
+                        use.hitCredit = uint32(obj.ObjectID);
+                        for (uint32 s : chain)
+                        {
+                            auto hc = spellHitCredits.find(s);
+                            if (hc == spellHitCredits.end())
+                                continue;
+                            for (auto const& hit : hc->second)
+                                if (hit.second == use.hitCredit && _creatureSpawns.count(hit.first)
+                                    && std::find(use.creatures.begin(), use.creatures.end(), hit.first) == use.creatures.end())
+                                    use.creatures.push_back(hit.first);
+                        }
+                        // or the spell has to be used on the objective creature itself
+                        // (its target condition names it): a script behind the spell gives the credit
+                        for (uint32 s : chain)
+                        {
+                            auto st = spellTargets.find(s);
+                            if (st == spellTargets.end())
+                                continue;
+                            for (uint32 entry : st->second)
+                            {
+                                auto sc = scriptCredits.find(entry);   // (hitcreditchain) or its script gives the credit later
+                                bool const gives = entry == use.hitCredit || (sc != scriptCredits.end() && sc->second.count(use.hitCredit));
+                                if (gives && _creatureSpawns.count(entry)
+                                    && std::find(use.creatures.begin(), use.creatures.end(), entry) == use.creatures.end())
+                                    use.creatures.push_back(entry);
+                            }
+                        }
+                        if (!use.creatures.empty())
+                        {
+                            _questUse[quest->GetQuestId()].push_back(use);
+                            added = true;
+                        }
+                    }
+                    std::vector<uint32> wanted;
+                    if (completes && quest->GetObjectives().empty())
+                        wanted.push_back(0);
+                    for (QuestObjective const& obj : quest->GetObjectives())
+                        if (obj.Type == QUEST_OBJECTIVE_ITEM && made.count(obj.ObjectID) && uint32(obj.ObjectID) != quest->GetSrcItemId())
+                            wanted.push_back(obj.ObjectID);
+                    if (!wanted.empty())
+                    {
+                        BotLifeQuestUse use;
+                        use.item = proto->ItemId;
+                        use.spell = spell;
+                        bool usable = true;
+                        if (useInfo->RequiresSpellFocus)
+                        {
+                            auto fo = _focusObjects.find(useInfo->RequiresSpellFocus);
+                            if (fo != _focusObjects.end())
+                                for (uint32 entry : fo->second)
+                                    if (_goSpawns.count(entry))
+                                        use.objects.push_back(entry);
+                            usable = !use.objects.empty();
+                        }
+                        else
+                        {
+                            for (uint32 s : chain)
+                            {
+                                auto st = spellTargets.find(s);
+                                if (st != spellTargets.end())
+                                    for (uint32 creature : st->second)
+                                        if (_creatureSpawns.count(creature))
+                                            use.creatures.push_back(creature);
+                                if (corpseSpells.count(s))
+                                    use.corpse = true;
+                            }
+                            // a target or a place nothing in the data names
+                            if (use.creatures.empty() && (useInfo->NeedsExplicitUnitTarget() || useInfo->AreaGroupId > 0))
+                                usable = false;
+                        }
+                        if (usable)
+                            for (uint32 item : wanted)
+                            {
+                                use.makes = item;
+                                _questUse[quest->GetQuestId()].push_back(use);
+                            }
+                    }
+                }
+                for (QuestObjective const& obj : quest->GetObjectives())
+                {
+                    if (obj.Type != QUEST_OBJECTIVE_MONSTER)
+                        continue;
+                    if (!credits.count(obj.ObjectID))
+                    {
+                        // no credit in the spell itself: a scripted creature (C++) gives it when the
+                        // item of the quest hits it (Lazy Peons: the blackjack)
+                        CreatureTemplate const* ct = sObjectMgr->GetCreatureTemplate(obj.ObjectID);
+                        if (credits.empty() && ct && ct->ScriptID && _creatureSpawns.count(obj.ObjectID) && !_creditSources.count(obj.ObjectID))
+                        {
+                            _creditSources[obj.ObjectID].push_back(BotLifeCreditSource{ obj.ObjectID, spell });
+                            added = true;
+                        }
+                        continue;
+                    }
+                    std::vector<uint32> targets;
+                    for (uint32 s : chain)
+                    {
+                        auto st = spellTargets.find(s);
+                        if (st != spellTargets.end())
+                            targets.insert(targets.end(), st->second.begin(), st->second.end());
+                    }
+                    targets.push_back(obj.ObjectID);
+                    auto kc = _killCreditSources.find(obj.ObjectID);
+                    if (kc != _killCreditSources.end())
+                        targets.insert(targets.end(), kc->second.begin(), kc->second.end());
+                    bool anySpawned = false;
+                    for (uint32 creature : targets)
+                    {
+                        if (!_creatureSpawns.count(creature))
+                            continue;
+                        auto& list = _creditSources[obj.ObjectID];
+                        if (std::none_of(list.begin(), list.end(), [&](BotLifeCreditSource const& s) { return s.creature == creature && s.spell == spell; }))
+                            list.push_back(BotLifeCreditSource{ creature, spell });
+                        added = true;
+                        anySpawned = true;
+                    }
+                    // the credit lands on the user itself (Keys to the Hot Rod: 48323), no creature to go
+                    // to: the item is used where the bot stands while the objective is open (the helper path of UseQuestItem)
+                    SpellInfo const* selfInfo = sSpellMgr->GetSpellInfo(spell);
+                    if (!anySpawned && selfInfo && !selfInfo->NeedsExplicitUnitTarget())
+                    {
+                        auto& uses = _questUse[quest->GetQuestId()];
+                        if (std::none_of(uses.begin(), uses.end(), [&](BotLifeQuestUse const& u) { return u.credit == uint32(obj.ObjectID) && u.item == proto->ItemId; }))
+                        {
+                            BotLifeQuestUse use;
+                            use.item = proto->ItemId;
+                            use.spell = spell;
+                            use.credit = obj.ObjectID;
+                            // the spell only works at a focus object: go and stand there, not usable when none is spawned
+                            bool usable = true;
+                            if (selfInfo->RequiresSpellFocus)
+                            {
+                                auto fo = _focusObjects.find(selfInfo->RequiresSpellFocus);
+                                if (fo != _focusObjects.end())
+                                    for (uint32 entry : fo->second)
+                                        if (_goSpawns.count(entry))
+                                            use.objects.push_back(entry);
+                                usable = !use.objects.empty();
+                            }
+                            if (usable)
+                            {
+                                uses.push_back(use);
+                                added = true;
+                            }
+                        }
+                        else
+                            added = true;
+                    }
+                }
+            }
+            if (added)
+                ++itemQuests;
+        }
+        // a tool the quest does not hand out makes the objective item - when the tool lies or
+        // drops somewhere in the open world, or a vendor sells it
+        uint32 toolQuests = 0;
+        for (auto const& qp : sObjectMgr->GetQuestTemplates())
+        {
+            Quest const* quest = qp.second;
+            for (QuestObjective const& obj : quest->GetObjectives())
+            {
+                auto tl = obj.Type == QUEST_OBJECTIVE_ITEM ? toolItems.find(obj.ObjectID) : toolItems.end();
+                if (tl == toolItems.end())
+                    continue;
+                for (auto const& tool : tl->second)
+                {
+                    if (tool.first == quest->GetSrcItemId())
+                        continue;   // handed out: the uses above
+                    auto& uses = _questUse[quest->GetQuestId()];
+                    if (std::any_of(uses.begin(), uses.end(), [&](BotLifeQuestUse const& u) { return u.item == tool.first && u.makes == uint32(obj.ObjectID); }))
+                        continue;
+                    bool source = _itemVendorSources.count(tool.first) != 0;
+                    auto gs = _itemGoSources.find(tool.first);
+                    if (gs != _itemGoSources.end())
+                        for (uint32 go : gs->second)
+                            if (_goSpawns.count(go))
+                                source = true;
+                    auto cs = _itemCreatureSources.find(tool.first);
+                    if (cs != _itemCreatureSources.end())
+                        for (uint32 creature : cs->second)
+                            if (_creatureSpawns.count(creature))
+                                source = true;
+                    SpellInfo const* useInfo = sSpellMgr->GetSpellInfo(tool.second);
+                    if (!source || !useInfo)
+                        continue;
+                    BotLifeQuestUse use;
+                    use.item = tool.first;
+                    use.spell = tool.second;
+                    use.makes = obj.ObjectID;
+                    use.tool = true;
+                    if (useInfo->RequiresSpellFocus)
+                    {
+                        auto fo = _focusObjects.find(useInfo->RequiresSpellFocus);
+                        if (fo != _focusObjects.end())
+                            for (uint32 entry : fo->second)
+                                if (_goSpawns.count(entry))
+                                    use.objects.push_back(entry);
+                        if (use.objects.empty())
+                            continue;
+                    }
+                    else
+                    {
+                        auto st = spellTargets.find(tool.second);
+                        if (st != spellTargets.end())
+                            for (uint32 creature : st->second)
+                                if (_creatureSpawns.count(creature))
+                                    use.creatures.push_back(creature);
+                        use.corpse = corpseSpells.count(tool.second) != 0;
+                        if (use.creatures.empty() && (useInfo->NeedsExplicitUnitTarget() || useInfo->AreaGroupId > 0))
+                            continue;
+                    }
+                    uses.push_back(use);
+                    ++toolQuests;
+                }
+            }
+        }
+        for (auto it = _questUse.begin(); it != _questUse.end();)
+            it = it->second.empty() ? _questUse.erase(it) : std::next(it);
+        BL_LOG_INFO("playerbots", "BotLife: {} tools that make an objective item", toolQuests);
+        // an item no quest hands out whose spell gives the credit of an objective on a named
+        // target: that target is a source of the credit with that spell
+        {
+            std::set<uint32> monsterCredits;
+            for (auto const& qp : sObjectMgr->GetQuestTemplates())
+                for (QuestObjective const& obj : qp.second->GetObjectives())
+                    if (obj.Type == QUEST_OBJECTIVE_MONSTER && obj.ObjectID)
+                        monsterCredits.insert(obj.ObjectID);
+            for (auto const& it : *sObjectMgr->GetItemTemplateStore())
+                for (uint8 i = 0; i < MAX_ITEM_PROTO_SPELLS; ++i)
+                {
+                    ItemTemplate const& proto = it.second;
+                    if (proto.Spells[i].SpellId <= 0 || proto.Spells[i].SpellTrigger != ITEM_SPELLTRIGGER_ON_USE)
+                        continue;
+                    uint32 const spell = uint32(proto.Spells[i].SpellId);
+                    std::set<uint32> credits;
+                    std::vector<uint32> chain{ spell };
+                    for (size_t n = 0; n < chain.size() && n < 4; ++n)
+                        if (SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(chain[n]))
+                            for (uint8 e = 0; e < MAX_SPELL_EFFECTS; ++e)
+                            {
+                                if ((spellInfo->Effects[e].Effect == SPELL_EFFECT_KILL_CREDIT || spellInfo->Effects[e].Effect == SPELL_EFFECT_KILL_CREDIT2)
+                                    && monsterCredits.count(uint32(spellInfo->Effects[e].MiscValue)))
+                                    credits.insert(uint32(spellInfo->Effects[e].MiscValue));
+                                if (spellInfo->Effects[e].TriggerSpell)
+                                    chain.push_back(spellInfo->Effects[e].TriggerSpell);
+                            }
+                    if (credits.empty())
+                        continue;
+                    std::set<uint32> targets;
+                    for (uint32 s : chain)
+                    {
+                        auto st = spellTargets.find(s);
+                        if (st != spellTargets.end())
+                            for (uint32 creature : st->second)
+                                if (_creatureSpawns.count(creature))
+                                    targets.insert(creature);
+                    }
+                    for (uint32 credit : credits)
+                        for (uint32 target : targets)
+                        {
+                            auto& list = _creditSources[credit];
+                            if (std::none_of(list.begin(), list.end(), [&](BotLifeCreditSource const& s) { return s.creature == target && s.spell == spell; }))
+                                list.push_back(BotLifeCreditSource{ target, spell });
+                        }
+                }
+            // every spell of a credit source: the items that cast it on use, and the creatures that drop them
+            std::set<uint32> sourceSpells;
+            for (auto const& cs : _creditSources)
+                for (BotLifeCreditSource const& src : cs.second)
+                    if (src.spell)
+                        sourceSpells.insert(src.spell);
+            _spellTools.clear();
+            std::vector<uint32> toolList;
+            for (auto const& it : *sObjectMgr->GetItemTemplateStore())
+                for (uint8 i = 0; i < MAX_ITEM_PROTO_SPELLS; ++i)
+                    if (it.second.Spells[i].SpellId > 0 && it.second.Spells[i].SpellTrigger == ITEM_SPELLTRIGGER_ON_USE
+                        && sourceSpells.count(uint32(it.second.Spells[i].SpellId)))
+                    {
+                        _spellTools[uint32(it.second.Spells[i].SpellId)].push_back(it.first);
+                        toolList.push_back(it.first);
+                    }
+            for (size_t from = 0; from < toolList.size(); from += 1000)
+                if (QueryResult result = WorldDatabase.Query(BL_SQL("SELECT ct.entry, clt.item FROM creature_loot_template clt "
+                    "JOIN creature_template ct ON ct.lootid = clt.entry WHERE clt.mincountOrRef > 0 AND clt.item IN ({})",
+                    JoinIds(toolList, from, std::min(toolList.size(), from + 1000)))))
+                {
+                    do
+                    {
+                        Field* f = result->Fetch();
+                        auto& list = _itemCreatureSources[f[1].GetUInt32()];
+                        if (std::find(list.begin(), list.end(), f[0].GetUInt32()) == list.end())
+                            list.push_back(f[0].GetUInt32());
+                    } while (result->NextRow());
+                }
+            BL_LOG_INFO("playerbots", "BotLife: {} spells of credit sources an item casts ({} items)", _spellTools.size(), toolList.size());
+        }
+        BL_LOG_INFO("server.loading", ">> BotLife: {} quests with an item to use on a creature, {} credits that come from a talk, a spell or an item, "
+            "{} quests whose item makes the objective or completes the quest", itemQuests, _creditSources.size(), _questUse.size());
+    }
+
+    LoadAreaTriggers();
+    LoadBadQuests();
+}
+
+void BotLifeMgr::LoadAreaTriggers()
+{
+    _triggerCells.clear();
+    uint32 count = 0;
+    for (uint32 i = 0; i < sAreaTriggerStore.GetNumRows(); ++i)
+    {
+        AreaTriggerEntry const* at = sAreaTriggerStore.LookupEntry(i);
+        if (!at || sObjectMgr->GetAreaTrigger(at->ID) || sObjectMgr->IsTavernAreaTrigger(at->ID))
+            continue;
+        float reach = std::max(at->Radius, std::max(at->BoxLength, at->BoxWidth) * 0.5f);
+        if (reach > 150.0f)
+            continue;   // huge zone-wide triggers are not what we are after
+        // register in every cell the trigger touches
+        for (float x = at->Pos.X - reach; x <= at->Pos.X + reach + TRIGGER_CELL; x += TRIGGER_CELL)
+            for (float y = at->Pos.Y - reach; y <= at->Pos.Y + reach + TRIGGER_CELL; y += TRIGGER_CELL)
+            {
+                auto& v = _triggerCells[TriggerCellKey(at->ContinentID, std::min(x, at->Pos.X + reach), std::min(y, at->Pos.Y + reach))];
+                if (std::find(v.begin(), v.end(), at->ID) == v.end())
+                    v.push_back(at->ID);
+            }
+        ++count;
+    }
+    BL_LOG_INFO("server.loading", ">> BotLife: {} area triggers indexed for bots", count);
+}
+
+bool BotLifeMgr::HasGrindTarget(PlayerbotAI* botAI)
+{
+    Unit* target = botAI->GetAiObjectContext()->GetValue<Unit*>("grind target")->Get();
+    return target && target->IsAlive();
+}
+
+// grind on the way, but do not get stuck on a target the engine never attacks
+bool BotLifeMgr::TravelBlockedByTarget(PlayerbotAI* botAI, BotLifeInfo& t, uint32 now)
+{
+    if (now < t.ignoreTargetsUntil)
+        return false;
+    if (!HasGrindTarget(botAI))
+    {
+        t.targetWaitSince = 0;
+        if (t.travelBlockedSince && now - t.travelBlockedLast > 60000)
+            t.travelBlockedSince = 0;   // a minute without targets: a new run
+        return false;
+    }
+    if (!t.targetWaitSince)
+        t.targetWaitSince = now;
+    Player* bot = botAI->GetBot();
+    // a run whose last hold is long ago (the bot was busy elsewhere in between) is over; right after a fight it goes on,
+    // so that fights of more than a minute do not start a new run every time. A state set after the last hold is a new
+    // trip: a bot that leaves its grind spot seconds after a fight there does not inherit the run of the way in.
+    if (t.travelBlockedSince && now - t.travelBlockedLast > 60000 &&
+        (now - t.lastCombat > 15000 || int32(t.stateSince - t.travelBlockedLast) > 0))
+        t.travelBlockedSince = 0;
+    // A bot on a repair trip stood for hours in a camp of Blackrock Invaders (level 52, 60 s respawn):
+    // a fight was always less than 15 s ago, so the walk never began, the trip timed out and the vendor went on the skip
+    // list with nothing wrong with it. A run of holds lasts 45 seconds at most.
+    if (!t.travelBlockedSince)
+    {
+        t.travelBlockedSince = now;
+        t.travelBlockedMap = bot->GetMapId();
+        t.travelBlockedX = bot->GetPositionX();
+        t.travelBlockedY = bot->GetPositionY();
+    }
+    if (now - t.travelBlockedSince >= 45000)
+    {
+        Unit* target = botAI->GetAiObjectContext()->GetValue<Unit*>("grind target")->Get();
+        BL_LOG_INFO("playerbots", "BotLife {} (lvl {}): travel hold cap after {} s of holds, {} yd moved meanwhile, ignores grind targets "
+            "for 90 s; at {:.0f} {:.0f} {:.0f} map {}, state {}, dest {:.0f} {:.0f} {:.0f} map {} ({} yd), repair vendor {}, quest {}, "
+            "grind target {} ({}), last fight {} s ago",
+            bot->GetName(), uint32(bot->GetLevel()), (now - t.travelBlockedSince) / IN_MILLISECONDS,
+            bot->GetMapId() == t.travelBlockedMap ? int32(bot->GetExactDist2d(t.travelBlockedX, t.travelBlockedY)) : -1,
+            bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ(), bot->GetMapId(), uint32(t.state),
+            t.destX, t.destY, t.destZ, t.destMap,
+            t.hasDest && bot->GetMapId() == t.destMap ? int32(bot->GetExactDist(t.destX, t.destY, t.destZ)) : -1,
+            t.repairTrip ? t.repairVendor : 0, t.questId, target ? target->GetName() : "-", target ? target->GetEntry() : 0,
+            t.lastCombat ? (now - t.lastCombat) / IN_MILLISECONDS : 0);
+        t.travelCapAt = now;
+        t.travelCapMap = bot->GetMapId();
+        t.travelCapX = bot->GetPositionX();
+        t.travelCapY = bot->GetPositionY();
+        t.travelBlockedSince = 0;
+        t.targetWaitSince = 0;
+        t.ignoreTargetsUntil = now + 90000;
+        return false;
+    }
+    if (now - t.targetWaitSince < 15000 || now - t.lastCombat < 15000)
+    {
+        t.travelBlockedLast = now;
+        return true;
+    }
+    t.targetWaitSince = 0;
+    t.ignoreTargetsUntil = now + 30000;
+    return false;
+}
+
+// the giver / ender was not at its spawn - it may walk a path: find it within 150 yd and walk after it
+// (at most four times per visit). True while the bot is on its way.
+bool BotLifeMgr::ChaseWalkingNpc(Player* bot, BotLifeInfo& t)
+{
+    if (t.npcIsGo || t.npcChase >= 4)
+        return false;
+    Creature* npc = bot->FindNearestCreature(t.npcEntry, 150.0f, true);
+    if (!npc || npc->IsInCombat())
+        return false;
+    ++t.npcChase;
+    SetDest(t, npc->GetMapId(), npc->GetPositionX(), npc->GetPositionY(), npc->GetPositionZ(), 4.0f);
+    t.lastMoveOrder = 0;
+    if (_debug)
+        BL_LOG_INFO("playerbots", "BotLife {}: {} ({}) is not at its spawn, walking after it ({} yd)", bot->GetName(), npc->GetName(),
+            npc->GetEntry(), uint32(bot->GetExactDist(npc)));
+    return true;
+}
+
+BotLifeQuestPlan const* BotLifeMgr::FindPlan(uint32 questId)
+{
+    static thread_local uint32 t_lastQuest = 0;
+    static thread_local BotLifeQuestPlan const* t_lastPlan = nullptr;
+    if (t_lastPlan && t_lastQuest == questId)
+        return t_lastPlan;
+    std::shared_lock<std::shared_mutex> guard(_planLock);
+    auto it = _plans.find(questId);
+    if (it == _plans.end())
+        return nullptr;
+    t_lastQuest = questId;
+    t_lastPlan = &it->second;
+    return t_lastPlan;
+}
+
+BotLifeQuestPlan const& BotLifeMgr::GetPlan(Quest const* quest)
+{
+    // called from all map threads - the cache insert (rehash) raced with lookups elsewhere
+    if (BotLifeQuestPlan const* known = FindPlan(quest->GetQuestId()))
+        return *known;
+
+    BotLifeQuestPlan plan;
+    plan.supported = IsQuestSupported(quest);
+    if (plan.supported)
+    {
+        for (QuestObjective const& obj : quest->GetObjectives())
+        {
+            if (obj.Type == QUEST_OBJECTIVE_MONSTER)
+            {
+                plan.targetCreatures.insert(obj.ObjectID);
+                auto kc = _killCreditSources.find(obj.ObjectID);
+                if (kc != _killCreditSources.end())
+                    plan.targetCreatures.insert(kc->second.begin(), kc->second.end());
+                auto cs = _creditSources.find(obj.ObjectID);
+                if (cs != _creditSources.end())
+                    for (BotLifeCreditSource const& src : cs->second)
+                        if (src.spell || src.fight)
+                            plan.targetCreatures.insert(src.creature);   // attackable ones only get attacked (valid target check)
+            }
+            else if (obj.Type == QUEST_OBJECTIVE_ITEM)
+            {
+                auto src = _itemCreatureSources.find(obj.ObjectID);
+                if (src != _itemCreatureSources.end())
+                    plan.targetCreatures.insert(src->second.begin(), src->second.end());
+            }
+        }
+    }
+    std::unique_lock<std::shared_mutex> guard(_planLock);
+    return _plans.emplace(quest->GetQuestId(), std::move(plan)).first->second;   // another thread may have won: keep that one
+}
+
+bool BotLifeMgr::IsQuestSupported(Quest const* quest, char const** why)
+{
+    auto no = [why](char const* reason) { if (why) *why = reason; return false; };
+    // Death Comes From On High is done through the Eye of Acherus (DeathKnightEye)
+    if (quest && quest->GetQuestId() == 12641)
+        return true;
+    // (daily quests are never picked up): a daily is a quest like any other, and the only quests a
+    // bot of the level cap still has. Weekly, seasonal and the other repeatable ones stay out.
+    bool const daily = quest && quest->IsDaily();
+    if (!quest || quest->IsWeekly() || quest->IsSeasonal() || (quest->IsRepeatable() && !daily) || (daily && !_dailyQuests))
+        return no("weekly, seasonal or repeatable");
+    // QuestType 2 = normal (0 = auto complete, 1 = disabled); QuestInfoID 0 = plain quest (no group/dungeon/raid/pvp)
+    // (quest info 21 = class quest: the training quests of the monk)
+    // (type 0 as well - handed in on the spot, see AcceptQuests)
+    // (quest info 1 "Group" for up to 3 players as well - QuestDoable asks for the group)
+    bool const groupQuest = quest->GetQuestInfoID() == 1 && quest->GetSuggestedPlayers() <= 3;
+    if ((quest->GetQuestType() != 2 && quest->GetQuestType() != 0)
+        || (quest->GetQuestInfoID() != 0 && quest->GetQuestInfoID() != 21 && !groupQuest) || (quest->GetSuggestedPlayers() > 1 && !groupQuest))
+        return no("group, dungeon, raid or other special quest");
+    if (quest->HasSpecialFlag(QUEST_SPECIAL_FLAGS_TIMED) || quest->HasFlag(QUEST_FLAGS_FLAGS_PVP))
+        return no("timed or pvp");
+    if (quest->GetObjectives().empty())
+    {
+        // an event, an escort or a place has to complete it: only the place is something a bot can do
+        // (or the item of the quest completes it)
+        // (or an NPC / an object whose event completes it)
+        std::vector<uint32> eventCreatures, eventObjects;
+        QuestEventSpots(quest->GetQuestId(), eventCreatures, eventObjects);
+        // the server completes these itself after a timer, the bot only waits and fights
+        static std::set<uint32> const timerEventQuests = { 14154 };
+        if (timerEventQuests.count(quest->GetQuestId()))
+            return true;
+        if (quest->HasSpecialFlag(QUEST_SPECIAL_FLAGS_EXPLORATION_OR_EVENT) && !_questTriggers.count(quest->GetQuestId())
+            && !_questUse.count(quest->GetQuestId()) && eventCreatures.empty() && eventObjects.empty())
+            return no("an event or escort completes it");
+        // delivery / "talk to" quest: complete on accept, only the walk to the ender (an open world NPC) is needed
+        for (auto const& rel : sObjectMgr->GetCreatureQuestInvolvedRelationReverseBounds(quest->GetQuestId()))
+            if (_creatureSpawns.count(rel.second))
+                return true;
+        for (auto const& rel : sObjectMgr->GetGOQuestInvolvedRelationReverseBounds(quest->GetQuestId()))
+            if (_goSpawns.count(rel.second))
+                return true;   // (a quest object)
+        return no("ender not spawned in the open world (phase 1)");
+    }
+
+    // a creature a bot can fight: spawned in the open world, hostile or neutral, attackable
+    auto fightable = [this, quest](uint32 entry) -> bool
+    {
+        if (!_creatureSpawns.count(entry))
+            return false;
+        CreatureTemplate const* ct = sObjectMgr->GetCreatureTemplate(entry);
+        if (!ct || (ct->unit_flags & (UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE)))
+            return false;
+        // a scripted creature that is immune until its event starts (a captive that is set free) is fine
+        if ((ct->unit_flags & UNIT_FLAG_IMMUNE_TO_PC) && !ct->ScriptID && ct->AIName.empty())
+            return false;
+        FactionTemplateEntry const* ft = sFactionTemplateStore.LookupEntry(ct->faction);
+        if (!ft)
+            return false;
+        if (ft->IsHostileToPlayers() || ft->IsNeutralToAll())
+            return true;
+        // an NPC of the other faction (faction group masks: 2 = Alliance, 4 = Horde) - hostile to the
+        // side that can take this quest. QuestDoable checks it per bot.
+        uint32 const races = quest->GetAllowableRaces();
+        bool const forAlliance = !races || (races & RACEMASK_ALLIANCE), forHorde = !races || (races & RACEMASK_HORDE);
+        uint32 const sides = (forAlliance ? 2 : 0) | (forHorde ? 4 : 0);
+        if (ft->hostileMask & sides)
+            return true;
+        // neutral to the players who can take the quest, with enemies of its own (yellow, attackable:
+        // Corrupted Bloodtalon) - as long as it has no role as an NPC
+        return !((ft->friendlyMask | ft->ourMask) & (sides | FACTION_MASK_PLAYER)) && !ct->npcflag;
+    };
+    // a credit that comes from a talk, a quest item or a spell instead of a kill
+    auto interactable = [this](uint32 credit) -> bool
+    {
+        if (_creditSources.count(credit))
+            return true;
+        auto co = _creditObjects.find(credit);   // (an object to open)
+        if (co != _creditObjects.end())
+            for (uint32 go : co->second)
+                if (_goSpawns.count(go))
+                    return true;
+        auto ec = _equipCredits.find(credit);    // (an item to put on, from a chest)
+        if (ec != _equipCredits.end())
+            for (uint32 item : ec->second)
+            {
+                auto ch = _equipItemChests.find(item);
+                if (ch != _equipItemChests.end())
+                    for (uint32 go : ch->second)
+                        if (_goSpawns.count(go))
+                            return true;
+            }
+        if (!_creatureSpawns.count(credit))
+            return false;
+        CreatureTemplate const* ct = sObjectMgr->GetCreatureTemplate(credit);
+        return ct && (ct->npcflag & (UNIT_NPC_FLAG_GOSSIP | UNIT_NPC_FLAG_SPELLCLICK));
+    };
+
+    for (QuestObjective const& obj : quest->GetObjectives())
+    {
+        if (obj.Type == QUEST_OBJECTIVE_MONSTER)
+        {
+            // "talk to" / "use on" objectives credit friendly NPCs: bots cannot do those
+            bool ok = fightable(obj.ObjectID);
+            if (!ok)
+            {
+                auto kc = _killCreditSources.find(obj.ObjectID);
+                if (kc != _killCreditSources.end())
+                    for (uint32 entry : kc->second)
+                        if (fightable(entry))
+                        {
+                            ok = true;
+                            break;
+                        }
+            }
+            // or an area trigger listed for this quest gives it
+            if (!ok && !interactable(obj.ObjectID) && !HasQuestHelper(quest, obj.ObjectID)   // (a helper)
+                && !_questTriggers.count(quest->GetQuestId()) && !ApproachCreditSpawned(obj.ObjectID)
+                && quest->GetQuestId() != 14293 /* the horse ride completes it */
+                && !DriveQuest(quest->GetQuestId()) /* (vehicledrive) followers brought to an NPC give it */
+                && !VisitQuest(quest->GetQuestId()) /* (acceptsummon) the vehicle ride past its creatures gives it */)
+                return no("credit creature that is not fought, talked to or hit by a known spell");
+        }
+        else if (obj.Type == QUEST_OBJECTIVE_LEARNSPELL)
+            continue;   // a class spell that comes with a level: checked per bot (QuestDoable)
+        else if (obj.Type == QUEST_OBJECTIVE_ITEM)
+        {
+            // a delivery - the quest hands the item out itself
+            if (obj.ObjectID == quest->GetSrcItemId())
+                continue;
+            bool ok = _itemGoSources.count(obj.ObjectID) > 0;
+            // a vendor in the open world sells it
+            if (!ok)
+            {
+                auto vs = _itemVendorSources.find(obj.ObjectID);
+                if (vs != _itemVendorSources.end())
+                    for (uint32 entry : vs->second)
+                        if (_creatureSpawns.count(entry))
+                        {
+                            ok = true;
+                            break;
+                        }
+            }
+            // the item of the quest makes it
+            if (!ok)
+            {
+                auto qu = _questUse.find(quest->GetQuestId());
+                if (qu != _questUse.end())
+                    for (BotLifeQuestUse const& use : qu->second)
+                        if (use.makes == uint32(obj.ObjectID))
+                        {
+                            ok = true;
+                            break;
+                        }
+            }
+            if (!ok)
+            {
+                auto cs = _itemCreatureSources.find(obj.ObjectID);
+                if (cs != _itemCreatureSources.end())
+                    for (uint32 entry : cs->second)
+                        if (fightable(entry))
+                        {
+                            ok = true;
+                            break;
+                        }
+            }
+            if (!ok)
+                ok = _itemClickSources.count(obj.ObjectID) != 0;   // a creature to click
+            if (!ok)
+                ok = _itemTalkSources.count(obj.ObjectID) != 0;    // an NPC that hands it out
+            if (!ok)
+                return no("item without a creature or chest to loot it from");
+        }
+        else if (obj.Type == QUEST_OBJECTIVE_GAMEOBJECT)
+        {
+            // an object to use, spawned in the open world
+            if (!_goSpawns.count(obj.ObjectID))
+                return no("object to use is not spawned in the open world");
+        }
+        else if (obj.Type == QUEST_OBJECTIVE_AREATRIGGER)
+        {
+            // a place to visit
+            if (!_questTriggers.count(quest->GetQuestId()))
+                return no("place to visit without an area trigger");
+        }
+        else if (obj.Type == QUEST_OBJECTIVE_TALKTO)
+        {
+            // somebody to talk to (or to click), spawned in the open world
+            if (!_creatureSpawns.count(obj.ObjectID))
+                return no("creature to talk to is not spawned in the open world");
+        }
+        else
+            return no("currency, reputation, money, pet battle or player kill objective");
+    }
+    // the ender has to be there as well
+    bool ender = false;
+    for (auto const& rel : sObjectMgr->GetCreatureQuestInvolvedRelationReverseBounds(quest->GetQuestId()))
+        if (_creatureSpawns.count(rel.second))
+            ender = true;
+    for (auto const& rel : sObjectMgr->GetGOQuestInvolvedRelationReverseBounds(quest->GetQuestId()))
+        if (_goSpawns.count(rel.second))
+            ender = true;   // (a quest object)
+    if (!ender && why)
+        return no("ender not spawned in the open world (phase 1)");   // (only for the report: QuestDoable checks it per bot)
+    return true;
+}
+
+bool BotLifeMgr::OwnSideCreature(Player* bot, uint32 entry) const
+{
+    CreatureTemplate const* ct = sObjectMgr->GetCreatureTemplate(entry);
+    FactionTemplateEntry const* ft = ct ? sFactionTemplateStore.LookupEntry(ct->faction) : nullptr;
+    if (!ft || ft->IsHostileToPlayers() || ft->IsNeutralToAll() || (ct->npcflag & UNIT_NPC_FLAG_GOSSIP))
+        return false;
+    uint32 const own = bot->GetTeam() == HORDE ? 4 : 2, other = bot->GetTeam() == HORDE ? 2 : 4;
+    return (ft->hostileMask & other) && !(ft->hostileMask & own);
+}
+
+bool BotLifeMgr::NearestQuestTrigger(Player* bot, uint32 questId, BotLifeSpawn& out) const
+{
+    auto it = _questTriggers.find(questId);
+    if (it == _questTriggers.end())
+        return false;
+    float best = MAX_TRAVEL_DIST;
+    bool found = false;
+    for (BotLifeSpawn const& s : it->second)
+    {
+        if (s.map != bot->GetMapId())
+            continue;
+        float const d = Dist2d(bot->GetPositionX(), bot->GetPositionY(), s.x, s.y);
+        if (d < best)
+        {
+            best = d;
+            out = s;
+            found = true;
+        }
+    }
+    return found;
+}
+
+// everything the quest needs (objective sources and the ender) is on this map within travel range
+// set while QuestDoable looks at a quest a walker does not have yet: see SpawnInPhase
+namespace
+{
+    thread_local bool tl_walkerAnyPhase = false;
+    struct WalkerAnyPhaseGuard
+    {
+        bool const old;
+        explicit WalkerAnyPhaseGuard(bool value) : old(tl_walkerAnyPhase) { tl_walkerAnyPhase = value; }
+        ~WalkerAnyPhaseGuard() { tl_walkerAnyPhase = old; }
+    };
+}
+
+bool BotLifeMgr::QuestDoable(Player* bot, Quest const* quest)
+{
+    if (quest->GetQuestId() == 14293)
+        return true;
+    if (VehicleQuest const* dq = DriveQuest(quest->GetQuestId()))   // (vehicledrive) doable where its vehicle stands
+    {
+        BotLifeSpawn spot;
+        return NearestSpawn(bot, std::vector<uint32>{ dq->vehicleEntry }, false, spot, MAX_TRAVEL_DIST);
+    }
+    WalkerAnyPhaseGuard const anyPhase(IsWalker(bot) && bot->GetQuestStatus(quest->GetQuestId()) == QUEST_STATUS_NONE);
+    // a group quest only for a bot in a group of at least the suggested size
+    if (quest->GetQuestInfoID() == 1 || quest->GetSuggestedPlayers() > 1)
+    {
+        Group const* group = bot->GetGroup();
+        if (!group || group->GetMembersCount() < std::max<uint32>(2, quest->GetSuggestedPlayers()))
+            return false;
+    }
+    BotLifeSpawn tmp;
+    for (QuestObjective const& obj : quest->GetObjectives())
+    {
+        std::vector<uint32> creatures, objects;
+        bool anywhere = false;   // made with the item of the quest, wherever the bot is
+        if (obj.Type == QUEST_OBJECTIVE_MONSTER)
+        {
+            creatures.push_back(obj.ObjectID);
+            auto kc = _killCreditSources.find(obj.ObjectID);
+            if (kc != _killCreditSources.end())
+                creatures.insert(creatures.end(), kc->second.begin(), kc->second.end());
+            // NPCs of this bot's own faction are targets for the other side only
+            creatures.erase(std::remove_if(creatures.begin(), creatures.end(), [&](uint32 entry) { return OwnSideCreature(bot, entry); }), creatures.end());
+            auto credit = _creditSources.find(obj.ObjectID);
+            if (credit != _creditSources.end())
+                for (BotLifeCreditSource const& src : credit->second)
+                    creatures.push_back(src.creature);
+            if (AddQuestHelperSpots(quest, obj.ObjectID, creatures, objects))
+                anywhere = true;
+            if (auto ac = _approachCredits.find(obj.ObjectID); ac != _approachCredits.end())   // walk up to it
+                creatures.insert(creatures.end(), ac->second.begin(), ac->second.end());
+            auto co = _creditObjects.find(obj.ObjectID);   // (an object to open)
+            if (co != _creditObjects.end())
+                objects.insert(objects.end(), co->second.begin(), co->second.end());
+            AddEquipChests(bot, obj.ObjectID, objects);
+            AddToolDropSpots(bot, obj.ObjectID, creatures);
+        }
+        else if (obj.Type == QUEST_OBJECTIVE_ITEM)
+        {
+            if (obj.ObjectID == quest->GetSrcItemId())
+                continue;   // handed out on accept
+            auto cs = _itemCreatureSources.find(obj.ObjectID);
+            if (cs != _itemCreatureSources.end())
+                creatures = cs->second;
+            AddItemVendors(bot, obj.ObjectID, creatures);
+            auto ic = _itemClickSources.find(obj.ObjectID);   // (a creature to click)
+            if (ic != _itemClickSources.end())
+                creatures.insert(creatures.end(), ic->second.begin(), ic->second.end());
+            auto itk = _itemTalkSources.find(obj.ObjectID);   // (an NPC that hands it out)
+            if (itk != _itemTalkSources.end())
+                for (BotLifeCreditSource const& src : itk->second)
+                    creatures.push_back(src.creature);
+            anywhere = AddQuestUseSpots(quest, obj.ObjectID, creatures, objects, bot);   // (bot - a tool to fetch)
+            auto gs = _itemGoSources.find(obj.ObjectID);
+            if (gs != _itemGoSources.end())
+                objects = gs->second;
+        }
+        else if (obj.Type == QUEST_OBJECTIVE_TALKTO)
+            creatures.push_back(obj.ObjectID);   // somebody to talk to
+        else if (obj.Type == QUEST_OBJECTIVE_GAMEOBJECT)
+            objects.push_back(obj.ObjectID);
+        else if (obj.Type == QUEST_OBJECTIVE_LEARNSPELL)
+        {
+            if (!bot->HasSpell(obj.ObjectID))
+                return false;
+            continue;
+        }
+        else if (obj.Type == QUEST_OBJECTIVE_AREATRIGGER)
+        {
+            if (!NearestQuestTrigger(bot, quest->GetQuestId(), tmp))
+                return false;
+            continue;
+        }
+        bool found = (!creatures.empty() && NearestSpawn(bot, creatures, false, tmp, MAX_TRAVEL_DIST))
+            || (!objects.empty() && NearestSpawn(bot, objects, true, tmp, MAX_TRAVEL_DIST));
+        // a creature credit that a listed area trigger gives
+        if (!found && !anywhere && obj.Type == QUEST_OBJECTIVE_MONSTER && NearestQuestTrigger(bot, quest->GetQuestId(), tmp))
+            continue;
+        if (!found && !anywhere)
+            return false;
+    }
+    if (quest->GetObjectives().empty() && quest->HasSpecialFlag(QUEST_SPECIAL_FLAGS_EXPLORATION_OR_EVENT)
+        && quest->GetQuestId() != 14154)
+    {
+        if (_questUse.count(quest->GetQuestId()))
+        {
+            // the item of the quest completes it, at a place or wherever the bot is
+            std::vector<uint32> creatures, objects;
+            if (!AddQuestUseSpots(quest, 0, creatures, objects)
+                && !(!creatures.empty() && NearestSpawn(bot, creatures, false, tmp, MAX_TRAVEL_DIST))
+                && !(!objects.empty() && NearestSpawn(bot, objects, true, tmp, MAX_TRAVEL_DIST)))
+                return false;
+        }
+        else if (!NearestQuestTrigger(bot, quest->GetQuestId(), tmp))
+        {
+            // an event completes it - the NPC or the object behind it, within reach
+            std::vector<uint32> creatures, objects;
+            QuestEventSpots(quest->GetQuestId(), creatures, objects);
+            if (!(!creatures.empty() && NearestSpawn(bot, creatures, false, tmp, MAX_TRAVEL_DIST))
+                && !(!objects.empty() && NearestSpawn(bot, objects, true, tmp, MAX_TRAVEL_DIST)))
+                return false;
+        }
+    }
+    std::vector<uint32> enders, goEnders;
+    for (auto const& rel : sObjectMgr->GetCreatureQuestInvolvedRelationReverseBounds(quest->GetQuestId()))
+        enders.push_back(rel.second);
+    for (auto const& rel : sObjectMgr->GetGOQuestInvolvedRelationReverseBounds(quest->GetQuestId()))
+        goEnders.push_back(rel.second);   // (a quest object)
+    return (!enders.empty() && NearestSpawn(bot, enders, false, tmp, MAX_TRAVEL_DIST))
+        || (!goEnders.empty() && NearestSpawn(bot, goEnders, true, tmp, MAX_TRAVEL_DIST));
+}
+
+bool BotLifeMgr::QuestLevelOk(Player* bot, Quest const* quest) const
+{
+    int32 level = bot->GetLevel();
+    if (level < quest->GetMinLevel())
+        return false;
+    int32 questLevel = quest->GetQuestLevel() > 0 ? quest->GetQuestLevel() : level;
+    if (questLevel > level + 2)
+        return false;
+    // a walker tests every quest of its zones, the grey ones as well: a player can do them
+    if (IsWalker(bot))
+        return true;
+    if (questLevel >= level - 5)
+        return true;
+    // the next step of a chain the bot is on, up to 10 levels lower - players finish a chain too
+    // (Echo Isles: Young and Vicious, level 3, was too low at level 9 and the chain to Sen'jin Village stopped)
+    if (questLevel < level - 10)
+        return false;
+    if (quest->GetPrevQuestId() > 0 && bot->GetQuestRewardStatus(quest->GetPrevQuestId()))
+        return true;
+    auto in = _questLeadsIn.find(quest->GetQuestId());
+    if (in != _questLeadsIn.end())
+        for (uint32 prev : in->second)
+            if (bot->GetQuestRewardStatus(prev))
+                return true;
+    return false;
+}
+
+uint32 BotLifeMgr::ActiveQuestCount(Player* bot) const
+{
+    uint32 count = 0;
+    for (uint16 slot = 0; slot < MAX_QUEST_LOG_SIZE; ++slot)
+        if (bot->GetQuestSlotQuestId(slot))
+            ++count;
+    return count;
+}
+
+// quests the bots keep failing
+void BotLifeMgr::LoadBadQuests()
+{
+    auto bad = std::make_shared<std::unordered_set<uint32>>();
+    if (_questLearning)
+        if (QueryResult result = PlayerbotsDatabase.Query("SELECT quest FROM botlife_quest_record "
+            "WHERE (fails >= 6 AND wins = 0) OR (fails >= 30 AND wins * 15 < fails)"))
+            do
+            {
+                bad->insert(result->Fetch()[0].GetUInt32());
+            } while (result->NextRow());
+    size_t const count = bad->size();
+    std::atomic_store(&_badQuests, std::shared_ptr<std::unordered_set<uint32> const>(std::move(bad)));
+    BL_LOG_INFO("playerbots", "BotLife: {} quests the bots keep failing are out", count);
+}
+
+bool BotLifeMgr::IsBadQuest(uint32 questId) const
+{
+    std::shared_ptr<std::unordered_set<uint32> const> bad = std::atomic_load(&_badQuests);
+    return bad && bad->count(questId) > 0;
+}
+
+void BotLifeMgr::RecordQuest(uint32 questId, bool success)
+{
+    if (!_questLearning || !questId)
+        return;
+    PlayerbotsDatabase.Execute(BL_SQL("INSERT INTO botlife_quest_record (quest, fails, wins, ts) VALUES ({}, {}, {}, UNIX_TIMESTAMP()) "
+        "ON DUPLICATE KEY UPDATE fails = fails + {}, wins = wins + {}, ts = UNIX_TIMESTAMP()",
+        questId, success ? 0 : 1, success ? 1 : 0, success ? 0 : 1, success ? 1 : 0));
+}
+
+bool BotLifeMgr::HasAvailableQuest(Player* bot, BotLifeInfo& t, uint32 entry, bool go)
+{
+    for (uint32 questId : go ? sObjectMgr->GetGOQuestRelations(entry) : sObjectMgr->GetCreatureQuestRelations(entry))
+    {
+        if (t.skipQuests.count(questId))
+            continue;
+        Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
+        if (!quest || !QuestLevelOk(bot, quest) || !WalkAllows(bot, quest))   // (walker zones)
+            continue;
+        if (!GetPlan(quest).supported || (IsBadQuest(questId) && !IsWalker(bot)))
+        {
+            // a quest to skip is a reason for the visit as well: it opens the rest of its chain
+            if (CanSkipQuest(bot, quest))
+                return true;
+            continue;
+        }
+        if (bot->CanTakeQuest(quest, false) && bot->CanAddQuest(quest, false) && QuestDoable(bot, quest))
+            return true;
+        // a quest of the death knight chain the bot cannot get done is skipped at the giver
+        if (quest->GetZoneOrSort() == -372 && DeathKnightChainOpen(bot) && CanSkipQuest(bot, quest))
+            return true;
+    }
+    return false;
+}
+
+// a walker outside its quest zones: to a quest giver that has a quest of its zones for it
+bool BotLifeMgr::BringWalker(Player* bot, BotLifeInfo& t, uint32 now)
+{
+    uint32& next = t.nextWalkBring;   // per bot: this runs on the map threads
+    if (next && now < next)
+        return false;
+    next = now + 10 * MINUTE * IN_MILLISECONDS;
+    if (!bot->IsAlive() || bot->IsInCombat() || bot->IsBeingTeleported() || bot->GetGroup() || bot->GetMap()->Instanceable())
+        return false;
+
+    auto plain = [](BotLifeSpawn const& s) { return s.phaseId == 0 && s.phaseMask == 1; };
+    BotLifeSpawn const* best = nullptr;
+    for (auto const& mapGivers : _questGivers)
+    {
+        for (BotLifeSpawn const& s : mapGivers.second)
+        {
+            if (best && (plain(*best) || !plain(s)))
+                continue;   // an unphased spawn first: the phases of the bot are those of the place where it stands now
+            if (HasAvailableQuest(bot, t, s.entry, s.go))
+                best = &s;
+        }
+        if (best && plain(*best))
+            break;
+    }
+    if (!best)
+        return false;
+    BL_LOG_INFO("playerbots", "WALK {} lvl {}: no quest giver of its zones in reach (map {} zone {}), brought to {} {} on map {} at {} {} {}",
+        bot->GetName(), uint32(bot->GetLevel()), bot->GetMapId(), bot->GetZoneId(), best->go ? "object" : "creature", best->entry,
+        uint32(best->map), int32(best->x), int32(best->y), int32(best->z));
+    bot->TeleportTo(best->map, best->x, best->y, best->z + 0.5f, bot->GetOrientation());
+    SetState(bot, t, BotLifeState::IDLE, now, 0);
+    return true;
+}
+
+bool BotLifeMgr::FindQuestGiver(Player* bot, BotLifeInfo& t, BotLifeSpawn& out)
+{
+    auto it = _questGivers.find(bot->GetMapId());
+    if (it == _questGivers.end())
+        return false;
+
+    uint32 now = getMSTime();
+    uint32 zone = bot->GetZoneId();
+    float bx = bot->GetPositionX(), by = bot->GetPositionY();
+    std::vector<std::pair<float, BotLifeSpawn const*>> candidates;
+    for (BotLifeSpawn const& s : it->second)
+    {
+        float d = Dist2d(bx, by, s.x, s.y);
+        // a walker follows its chain across a zone border
+        if (d > 1500.0f || (s.zone != zone && d > 500.0f && !IsWalker(bot)))
+            continue;
+        if (!SpawnInPhase(bot, s))   // (objects too)
+            continue;
+        auto avoid = t.avoidNpc.find(s.entry | (s.go ? 0x80000000 : 0));
+        if (avoid != t.avoidNpc.end() && now < avoid->second)
+            continue;
+        candidates.emplace_back(d, &s);
+    }
+    std::sort(candidates.begin(), candidates.end(), [](auto const& a, auto const& b) { return a.first < b.first; });
+
+    std::set<uint32> checked;
+    for (auto const& c : candidates)
+    {
+        if (checked.size() >= 25)
+            break;
+        uint32 const key = c.second->entry | (c.second->go ? 0x80000000 : 0);
+        if (!checked.insert(key).second)
+            continue;
+        if (HasAvailableQuest(bot, t, c.second->entry, c.second->go))
+        {
+            out = *c.second;
+            return true;
+        }
+        t.avoidNpc[key] = now + 15 * MINUTE * IN_MILLISECONDS;
+    }
+    return false;
+}
+
+uint32 BotLifeMgr::AcceptQuests(Player* bot, Creature* npc, BotLifeInfo& t, uint32 now)
+{
+    // some quest givers are EscortAI NPCs whose OnQuestAccept starts the escort right away; EscortAI::Start()
+    // refuses (logs "attempts to Start while in combat") if the NPC is already fighting something else (e.g. npc_kayra_longmane,
+    // Zangarmarsh), silently leaving the quest accepted but never progressing. Skip the whole visit and try again later.
+    // An NPC without the quest giver flag offers nothing to a player either (EscortAI::Start() clears the npc flags
+    // for as long as the escort runs): a bot must not take the quest of an escort that is already under way.
+    if (npc->IsInCombat() || !npc->HasFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_QUESTGIVER))
+        return 0;
+    uint32 accepted = 0, skipped = 0;
+    // (a second round after a skipped quest: what it kept closed may be offered by the same NPC)
+    for (uint8 round = 0; round < 2 && (round == 0 || skipped); ++round)
+    for (uint32 questId : sObjectMgr->GetCreatureQuestRelations(npc->GetEntry()))
+    {
+        if (ActiveQuestCount(bot) >= _maxQuests)
+            break;
+        if (t.skipQuests.count(questId))
+            continue;
+        Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
+        if (!quest || !QuestLevelOk(bot, quest) || !WalkAllows(bot, quest))   // (walker zones)
+            continue;
+        // a quest a bot cannot do, or one the bots keep failing, is skipped: its chain goes on
+        if (!GetPlan(quest).supported || (IsBadQuest(questId) && !IsWalker(bot)))
+        {
+            if (IsBadQuest(questId))
+                Count(BLC_QUEST_BAD_SKIP);
+            if (SkipQuest(bot, quest))
+                ++skipped;
+            continue;
+        }
+        if (!bot->CanTakeQuest(quest, false) || !bot->CanAddQuest(quest, false) || !QuestDoable(bot, quest))
+        {
+            // the death knight chain goes on past a quest the bot cannot get done
+            if (quest->GetZoneOrSort() == -372 && DeathKnightChainOpen(bot) && SkipQuest(bot, quest))
+                ++skipped;
+            continue;
+        }
+        // an auto complete quest (a talk) has no accept: the NPC offers the reward right away
+        if (quest->GetQuestType() == 0)
+        {
+            if (TurnIn(bot, npc, questId))
+                ++accepted;
+            continue;
+        }
+        bot->AddQuestAndCheckCompletion(quest, npc);
+        if (bot->FindQuestSlot(questId) >= MAX_QUEST_LOG_SIZE)
+            continue;
+        t.questStarted[questId] = now;
+        if (IsWalker(bot))
+            BL_LOG_INFO("playerbots", "WALK {} lvl {}: accepted {} \"{}\" at {}", bot->GetName(), uint32(bot->GetLevel()), questId, quest->GetLogTitle(), npc->GetName());
+        ++accepted;
+        Count(BLC_QUEST_ACCEPT);
+        if (t.party && bot->GetGroup() && bot->GetGroup()->GetLeaderGUID() == bot->GetGUID())
+            PartyShareQuest(bot, quest, npc);
+        if (_chat && urand(0, 99) < 4 && CanBroadcast(now, 60000))
+        {
+            std::string text = PickText("broadcast_quest_accepted_generic", bot);
+            if (!text.empty())
+            {
+                std::ostringstream link;
+                link << "|cffffff00|Hquest:" << questId << ":" << quest->GetQuestLevel() << "|h[" << quest->GetLogTitle() << "]|h|r";
+                size_t pos = text.find("%quest_link");
+                if (pos != std::string::npos)
+                    text.replace(pos, 11, link.str());
+                if (text.find('%') == std::string::npos)
+                    Queue(urand(2000, 8000), bot, BOTLIFE_CHAT_GUILD, text);
+            }
+        }
+    }
+    if (_debug)
+        BL_LOG_INFO("playerbots", "BotLife {}: accepted {} quests from {}", bot->GetName(), accepted, npc->GetEntry());
+    return accepted + skipped;
+}
+
+// the quests of a quest object (a crate, a body, a wanted poster)
+uint32 BotLifeMgr::AcceptQuestsGo(Player* bot, GameObject* go, BotLifeInfo& t, uint32 now)
+{
+    uint32 accepted = 0;
+    for (uint32 questId : sObjectMgr->GetGOQuestRelations(go->GetEntry()))
+    {
+        if (ActiveQuestCount(bot) >= _maxQuests)
+            break;
+        if (t.skipQuests.count(questId))
+            continue;
+        Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
+        if (!quest || !QuestLevelOk(bot, quest) || !GetPlan(quest).supported || IsBadQuest(questId))
+            continue;
+        if (!bot->CanTakeQuest(quest, false) || !bot->CanAddQuest(quest, false) || !QuestDoable(bot, quest))
+            continue;
+        if (quest->GetQuestType() == 0)
+        {
+            if (TurnIn(bot, go, questId))
+                ++accepted;
+            continue;
+        }
+        bot->AddQuestAndCheckCompletion(quest, go);
+        if (bot->FindQuestSlot(questId) >= MAX_QUEST_LOG_SIZE)
+            continue;
+        t.questStarted[questId] = now;
+        ++accepted;
+        Count(BLC_QUEST_ACCEPT);
+    }
+    if (_debug)
+        BL_LOG_INFO("playerbots", "BotLife {}: accepted {} quests from object {}", bot->GetName(), accepted, go->GetEntry());
+    return accepted;
+}
+
+bool BotLifeMgr::FindQuestEnder(Player* bot, uint32 questId, BotLifeSpawn& out)
+{
+    // the nearest quest object that takes the quest, next to the NPCs below
+    BotLifeSpawn goEnder;
+    bool hasGoEnder = false;
+    {
+        std::vector<uint32> objects;
+        uint32 const nowGo = getMSTime();
+        PlayerbotAI* ai = GET_PLAYERBOT_AI(bot);
+        for (auto const& rel : sObjectMgr->GetGOQuestInvolvedRelationReverseBounds(questId))
+        {
+            if (ai)
+            {
+                auto avoid = sBotLife->Info(ai->GetBot()).avoidEnder.find(rel.second | 0x80000000);
+                if (avoid != sBotLife->Info(ai->GetBot()).avoidEnder.end() && nowGo < avoid->second)
+                    continue;
+            }
+            objects.push_back(rel.second);
+        }
+        hasGoEnder = !objects.empty() && NearestSpawn(bot, objects, true, goEnder, MAX_TRAVEL_DIST);
+    }
+    BotLifeSpawn npcEnder;
+    if (!FindQuestEnderNpc(bot, questId, npcEnder))
+    {
+        if (hasGoEnder)
+            out = goEnder;
+        return hasGoEnder;
+    }
+    out = npcEnder;
+    if (hasGoEnder && Dist2d(bot->GetPositionX(), bot->GetPositionY(), goEnder.x, goEnder.y)
+        < Dist2d(bot->GetPositionX(), bot->GetPositionY(), npcEnder.x, npcEnder.y))
+        out = goEnder;
+    return true;
+}
+
+bool BotLifeMgr::FindQuestEnderNpc(Player* bot, uint32 questId, BotLifeSpawn& out)
+{
+    std::vector<uint32> entries;
+    for (auto const& rel : sObjectMgr->GetCreatureQuestInvolvedRelationReverseBounds(questId))
+        entries.push_back(rel.second);
+    if (entries.empty())
+        return false;
+
+    PlayerbotAI* botAI = GET_PLAYERBOT_AI(bot);
+    uint32 now = getMSTime();
+    if (botAI)
+    {
+        std::vector<uint32> allowed;
+        // its own list. avoidNpc also holds every NPC that had no quest to GIVE this bot (15 minutes,
+        // FindQuestGiver) - such an NPC then could not take a quest in either ("no ender in reach").
+        for (uint32 e : entries)
+        {
+            auto avoid = sBotLife->Info(botAI->GetBot()).avoidEnder.find(e);
+            if (avoid == sBotLife->Info(botAI->GetBot()).avoidEnder.end() || now >= avoid->second)
+                allowed.push_back(e);
+        }
+        entries.swap(allowed);
+    }
+    return NearestSpawn(bot, entries, false, out, MAX_TRAVEL_DIST);
+}
+
+bool BotLifeMgr::NearestSpawn(Player* bot, std::vector<uint32> const& entries, bool gameObjects, BotLifeSpawn& out, float maxDist)
+{
+    auto const& store = gameObjects ? _goSpawns : _creatureSpawns;
+    float best = maxDist;
+    bool found = false;
+    float bx = bot->GetPositionX(), by = bot->GetPositionY();
+    for (uint32 entry : entries)
+    {
+        auto it = store.find(entry);
+        if (it == store.end())
+            continue;
+        for (BotLifeSpawn const& s : it->second)
+        {
+            if (s.map != bot->GetMapId())
+                continue;
+            if (!SpawnInPhase(bot, s))   // (objects too)
+                continue;
+            float d = Dist2d(bx, by, s.x, s.y);
+            if (d < best)
+            {
+                best = d;
+                out = s;
+                found = true;
+            }
+        }
+    }
+    return found;
+}
+
+// A quest that is played from a vehicle: the bot uses the vehicle ability on the quest creatures around it. The server scripts do
+// the rest (credit on spell hit, the ride itself). Returns true while the bot is on such a vehicle.
+// Quests played from a vehicle: the vehicle creature, its ability and the quest creatures to use it on. 'mount': the bot has to climb
+// on the vehicle itself (spell click); otherwise the quest script seats it.
+std::vector<BotLifeMgr::VehicleQuest> const& BotLifeMgr::VehicleQuests()
+{
+    static std::vector<VehicleQuest> const quests = {
+        { 14212, 35231, 67063, { 35229, 51277 }, 30.0f, false },   // Sacrifices: Throw Torch at the Bloodfang Stalkers from Crowley's Horse
+        { 14218, 35317, 67279, { 35229, 51277 }, 70.0f, true },    // By Blood and Ash: the Rebel Cannons at the cathedral
+        // The Hungry Ettin: on a Mountain Horse, rope in five others, bring them to Lorna Crowley
+        { 14416, 36540, 68903, { 36540 }, 100.0f, true, true, 36555, 5, 36457 },
+        // Rolling with my Homies: the keys call up the Hot Rod with the bot at the wheel; past the three homies
+        { 14071, 34840, 0, {}, 0.0f, false, false, 0, 0, 0, { 34890, 34892, 34954 }, 46856 },
+        // Young and Vicious: on Swiftclaw (the lasso seats the bot) to Notera at the raptor pens
+        { 24626, 38002, 0, {}, 0.0f, false, false, 0, 0, 0, { 38988 }, 0 },
+        // Necessary Roughness: the click on the parked Bilgewater Buccaneer calls up the one the bot
+        // rides; Throw Footbomb at the Steamwheedle Sharks in their line-up
+        { 24502, 37179, 69992, { 37114 }, 50.0f, true, false, 0, 0, 0, {}, 0, 48526 },
+        // Fourth and Goal: the same parked Buccaneer calls up the one for the kick
+        // (37213); Kick Footbomb at the goal between the smokestacks (Fourth And Goal Target)
+        { 28414, 37213, 70051, { 37203 }, 200.0f, true, false, 0, 0, 0, {}, 0, 48526 },
+        { 24503, 37213, 70051, { 37203 }, 200.0f, true, false, 0, 0, 0, {}, 0, 48526 },
+    };
+    return quests;
+}
+
+// a quest whose credits come while the bot steers a vehicle past creatures
+bool BotLifeMgr::VisitQuest(uint32 questId)
+{
+    for (VehicleQuest const& q : VehicleQuests())
+        if (q.questId == questId && !q.visit.empty())
+            return true;
+    return false;
+}
+
+// the quest of a vehicle the bot steers to a delivery NPC, or null
+BotLifeMgr::VehicleQuest const* BotLifeMgr::DriveQuest(uint32 questId)
+{
+    for (VehicleQuest const& q : VehicleQuests())
+        if (q.questId == questId && q.deliverEntry)
+            return &q;
+    return nullptr;
+}
+
+// The bot climbs on the vehicle of its vehicle quest (a free seat within 80 yards). True while it is busy with that.
+bool BotLifeMgr::VehicleQuestMount(Player* bot, BotLifeInfo& t, uint32 now)
+{
+    if (!bot->IsAlive())
+        return false;
+    for (VehicleQuest const& q : VehicleQuests())
+    {
+        // not on the vehicle any more: its item calls it up again (not while the item's own objective is
+        // still open - the quest item step uses it then)
+        if (q.summonItem && bot->GetQuestStatus(q.questId) == QUEST_STATUS_INCOMPLETE)
+        {
+            if (now - t.vehicleCastAt < 4000)
+                return true;   // the cast
+            Quest const* quest = sObjectMgr->GetQuestTemplate(q.questId);
+            bool first = true;
+            if (quest)
+                for (QuestObjective const& obj : quest->GetObjectives())
+                {
+                    first = !bot->IsQuestObjectiveComplete(quest, obj);
+                    break;
+                }
+            Item* item = bot->GetItemByEntry(q.summonItem);
+            if (!item || first || bot->IsInCombat() || now - t.vehicleCastAt < 15000)
+                continue;
+            bot->StopMoving();
+            SpellCastTargets targets;
+            bot->CastItemUseSpell(item, targets, 0, 0);
+            t.vehicleCastAt = now;
+            if (IsWalker(bot))
+                BL_LOG_INFO("playerbots", "WALK {} quest {}: calls up its vehicle with item {}", bot->GetName(), q.questId, q.summonItem);
+            return true;
+        }
+        if (!q.mount || bot->GetQuestStatus(q.questId) != QUEST_STATUS_INCOMPLETE)
+            continue;
+        Creature* best = nullptr;
+        float bestDist = 80.0f;
+        std::list<Creature*> list;
+        bot->GetCreatureListWithEntryInGrid(list, q.clickEntry ? q.clickEntry : q.vehicleEntry, 80.0f);
+        for (Creature* c : list)
+        {
+            Vehicle* kit = c->GetVehicleKit();
+            if (!c->IsAlive() || bot->GetExactDist(c) >= bestDist)
+                continue;
+            if (!q.clickEntry && (!kit || !kit->GetAvailableSeatCount()))   // a parked one has no seats
+                continue;
+            if (q.gossipMount && !c->HasFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_GOSSIP))   // (vehicledrive) somebody rides it
+                continue;
+            bestDist = bot->GetExactDist(c);
+            best = c;
+        }
+        if (!best)
+            return false;
+        if (bestDist > 4.0f)
+        {
+            if (bot->IsInCombat())   // (cannonfight) fight it out first; the climb itself is allowed in combat
+                return false;
+            if (!t.hasDest || t.destMap != bot->GetMapId() || std::fabs(t.destX - best->GetPositionX()) > 3.0f || std::fabs(t.destY - best->GetPositionY()) > 3.0f)
+                SetDest(t, bot->GetMapId(), best->GetPositionX(), best->GetPositionY(), best->GetPositionZ(), 3.0f);
+            Travel(bot, t, now);
+            return true;
+        }
+        if (now - t.vehicleCastAt < 3000)
+            return true;
+        bot->StopMoving();
+        if (q.gossipMount)   // (vehicledrive) the script behind the gossip seats the bot
+        {
+            if (!sScriptMgr->OnGossipHello(bot, best))
+                best->AI()->OnGossipHello(bot);
+        }
+        else
+            best->HandleSpellClick(bot);
+        t.vehicleCastAt = now;
+        if (IsWalker(bot))
+            BL_LOG_INFO("playerbots", "WALK {} quest {}: climbs on {} ({})", bot->GetName(), q.questId, best->GetName(), best->GetEntry());
+        return true;
+    }
+    return false;
+}
+
+bool BotLifeMgr::VehicleQuestAction(Player* bot, BotLifeInfo& t, uint32 now)
+{
+    Unit* base = bot->GetVehicleBase();
+    if (!base || base->GetTypeId() != TYPEID_UNIT)
+        return false;
+    std::vector<VehicleQuest> const& quests = VehicleQuests();
+    for (VehicleQuest const& q : quests)
+    {
+        if (base->GetEntry() != q.vehicleEntry || bot->GetQuestStatus(q.questId) != QUEST_STATUS_INCOMPLETE)
+            continue;
+        if (q.deliverEntry)   // (vehicledrive) the bot steers this one itself
+            return VehicleDrive(bot, t, base, q, now);
+        if (!q.visit.empty())   // (vehiclevisit) past the creatures of the quest
+            return VehicleVisit(bot, t, base, q, now);
+        if (now - t.vehicleCastAt < 3000)
+            return true;
+        Creature* best = nullptr; float bestDist = q.range;
+        for (uint32 entry : q.targets)
+            if (Creature* c = bot->FindNearestCreature(entry, q.range, true))
+                if (c->GetDistance(bot) < bestDist)
+                {
+                    best = c;
+                    bestDist = c->GetDistance(bot);
+                }
+        if (best)
+        {
+            base->CastSpell(best->GetPositionX(), best->GetPositionY(), best->GetPositionZ(), q.spellId, false);
+            t.vehicleCastAt = now;
+            if (IsWalker(bot))
+                BL_LOG_INFO("playerbots", "WALK {} quest {}: vehicle ability {} at {} ({:.0f} yd)", bot->GetName(), q.questId, q.spellId, best->GetName(), bestDist);
+        }
+        return true;
+    }
+    return false;
+}
+
+// The bot steers the vehicle past the creatures of the quest, one after the other; the scripts there do
+// the rest (Rolling with my Homies: the Hot Rod picks a homie up as soon as it is near him). True while the bot is busy with it.
+bool BotLifeMgr::VehicleVisit(Player* bot, BotLifeInfo& t, Unit* base, VehicleQuest const& q, uint32 now)
+{
+    if (t.vehicleVisitIdx >= q.visit.size())
+        t.vehicleVisitIdx = 0;
+    uint32 const entry = q.visit[t.vehicleVisitIdx];
+    BotLifeSpawn spot;
+    if (!NearestSpawn(bot, std::vector<uint32>{ entry }, false, spot, MAX_TRAVEL_DIST) || spot.map != bot->GetMapId())
+    {
+        ++t.vehicleVisitIdx;   // not in the world for this bot: the next one
+        return true;
+    }
+    if (base->GetExactDist(spot.x, spot.y, spot.z) > 5.0f)
+    {
+        if (now - t.vehicleMoveAt > 1500)
+        {
+            base->GetMotionMaster()->MovePoint(0, spot.x, spot.y, spot.z, true);
+            t.vehicleMoveAt = now;
+        }
+        std::string const text = "steers to " + std::to_string(entry);
+        if (IsWalker(bot) && text != t.scenarioNote)
+        {
+            t.scenarioNote = text;
+            BL_LOG_INFO("playerbots", "WALK {} quest {}: {} ({:.0f} yd)", bot->GetName(), q.questId, text, base->GetExactDist(spot.x, spot.y, spot.z));
+        }
+        t.vehicleArriveAt = 0;
+        return true;
+    }
+    base->StopMoving();
+    if (!t.vehicleArriveAt)
+    {
+        t.vehicleArriveAt = now;
+        if (IsWalker(bot))
+            BL_LOG_INFO("playerbots", "WALK {} quest {}: vehicle stands at {}", bot->GetName(), q.questId, entry);
+    }
+    else if (now - t.vehicleArriveAt > 4000)   // the script there has had its moment
+    {
+        ++t.vehicleVisitIdx;
+        t.vehicleArriveAt = 0;
+    }
+    return true;
+}
+
+// The bot steers the vehicle itself - it has no client to do that, so the vehicle creature gets the move
+// orders (as the playerbot engine does). With the ability it ropes in followers from the creatures around it, then brings them to the
+// delivery NPC. The Hungry Ettin (14416): Mountain Horses to Lorna Crowley. True while the bot is busy with it.
+bool BotLifeMgr::VehicleDrive(Player* bot, BotLifeInfo& t, Unit* base, VehicleQuest const& q, uint32 now)
+{
+    Quest const* quest = sObjectMgr->GetQuestTemplate(q.questId);
+    if (!quest)
+        return true;
+    uint32 open = 0;
+    for (QuestObjective const& obj : quest->GetObjectives())
+        if (obj.Type == QUEST_OBJECTIVE_MONSTER && !bot->IsQuestObjectiveComplete(quest, obj))
+            open += uint32(std::max<int32>(0, int32(obj.Amount) - int32(bot->GetQuestObjectiveCounter(obj.ID))));
+    open = std::min<uint32>(open ? open : q.followerCount, q.followerCount);
+    // the followers roped in so far: they belong to the bot or to the vehicle it steers
+    uint32 followers = 0;
+    std::list<Creature*> mine;
+    bot->GetCreatureListWithEntryInGrid(mine, q.followerEntry, 80.0f);
+    for (Creature* c : mine)
+    {
+        if (!c->IsAlive())
+            continue;
+        ObjectGuid const summoner = c->ToTempSummon() ? c->ToTempSummon()->GetSummonerGUID() : ObjectGuid::Empty;
+        if (c->GetOwnerGUID() == bot->GetGUID() || c->GetOwnerGUID() == base->GetGUID() || summoner == bot->GetGUID() || summoner == base->GetGUID())
+            ++followers;
+    }
+    auto drive = [&](float x, float y, float z, float stop) -> bool   // true once the vehicle is there
+    {
+        if (base->GetExactDist(x, y, z) <= stop)
+        {
+            base->StopMoving();
+            return true;
+        }
+        if (now - t.vehicleMoveAt > 1500)
+        {
+            base->GetMotionMaster()->MovePoint(0, x, y, z, true);
+            t.vehicleMoveAt = now;
+        }
+        return false;
+    };
+    auto note = [&](std::string const& text)
+    {
+        if (!IsWalker(bot) || text == t.scenarioNote)   // one line per change of step
+            return;
+        t.scenarioNote = text;
+        BL_LOG_INFO("playerbots", "WALK {} quest {}: {} (followers {}/{})", bot->GetName(), q.questId, text, followers, open);
+    };
+    if (followers < open)
+    {
+        Creature* next = nullptr;
+        float nextDist = q.range;
+        for (uint32 entry : q.targets)
+        {
+            std::list<Creature*> list;
+            bot->GetCreatureListWithEntryInGrid(list, entry, q.range);
+            for (Creature* c : list)
+            {
+                if (c == base || !c->IsAlive() || c->GetExactDist(base) >= nextDist)
+                    continue;
+                if (Vehicle* kit = c->GetVehicleKit())
+                    if (kit->GetPassenger(0))
+                        continue;   // somebody rides it
+                nextDist = c->GetExactDist(base);
+                next = c;
+            }
+        }
+        if (!next)
+        {
+            note("no free creature to rope in, waits");
+            return true;
+        }
+        if (!drive(next->GetPositionX(), next->GetPositionY(), next->GetPositionZ(), 6.0f))
+        {
+            note("steers to " + next->GetName());
+            return true;
+        }
+        if (now - t.vehicleCastAt < 3000)
+            return true;
+        base->SetFacingToObject(next);
+        base->CastSpell(next, q.spellId, false);
+        t.vehicleCastAt = now;
+        t.scenarioNote.clear();
+        note("vehicle ability " + std::to_string(q.spellId) + " on " + next->GetName());
+        return true;
+    }
+    BotLifeSpawn spot;
+    if (!NearestSpawn(bot, std::vector<uint32>{ q.deliverEntry }, false, spot, MAX_TRAVEL_DIST) || spot.map != bot->GetMapId())
+    {
+        note("delivery NPC not found");
+        return true;
+    }
+    if (drive(spot.x, spot.y, spot.z, 3.0f))
+        note("stands at the delivery NPC");
+    else
+        note("steers to the delivery NPC");
+    return true;
+}
+
+// can the bot see this creature spawn? In the zone the bot is in the phases have to overlap.
+// Elsewhere on the map the bot gets its phase when it arrives: only the phase 1 spawns count there, as before.
+bool BotLifeMgr::SpawnInPhase(Player* bot, BotLifeSpawn const& spawn) const
+{
+    if (spawn.phaseMask & bot->GetPhaseMask())
+        return true;
+    // a MoP phase id: visible when the bot has that phase
+    if (spawn.phaseId && bot->HasPhaseList(spawn.phaseId))
+        return true;
+    // a walker judging a quest it does not have yet: the quest brings the phase
+    if (tl_walkerAnyPhase && (spawn.phaseMask || spawn.phaseId) && spawn.zone == bot->GetZoneId())
+        return true;
+    return spawn.zone != bot->GetZoneId() && (spawn.phaseMask & 1);
+}
+
+// encounters that begin with a conversation: (quest, gossip starter, creature that must become attackable).
+// 24814 An Ancient Enemy: Vol'jin ("I am ready") starts the fight, Zar'jira is not attackable before; the event resets after 3 minutes.
+bool BotLifeMgr::StartEventCreature(Player* bot, BotLifeInfo& t, uint32 now)
+{
+    static constexpr uint32 kStarts[][3] = { { 24814, 38225, 38306 } };
+    for (auto const& st : kStarts)
+    {
+        if (bot->GetQuestStatus(st[0]) != QUEST_STATUS_INCOMPLETE)
+            continue;
+        Creature* target = bot->FindNearestCreature(st[2], 120.0f, true);
+        if (!target || !target->HasFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE))
+            continue;   // already attackable (or not here): the fight is on
+        Creature* starter = bot->FindNearestCreature(st[1], 120.0f, true);
+        if (!starter || !starter->HasFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_GOSSIP))
+            continue;   // the event is running (the gossip is off) or the starter is not here
+        auto it = t.interacted.find(starter->GetGUID());
+        if (it != t.interacted.end() && it->second > now)
+            continue;
+        if (bot->GetExactDist(starter) > 6.0f)
+        {
+            SetDest(t, bot->GetMapId(), starter->GetPositionX(), starter->GetPositionY(), starter->GetPositionZ(), 3.0f);
+            return Travel(bot, t, now);
+        }
+        bot->StopMoving();
+        bot->SetFacingToObject(starter);
+        if (t.interacted.size() > 32)
+            t.interacted.clear();
+        t.interacted[starter->GetGUID()] = now + 60000;
+        BL_LOG_INFO("playerbots", "BotLife {}: starts the event of quest {} by talking to {} ({})", bot->GetName(), st[0], starter->GetName(), starter->GetEntry());
+        TalkTo(bot, starter);
+        t.interactUntil = now + 3000;
+        return true;
+    }
+    return false;
+}
+
+// The caravan rides of the Northern Barrens (13949, 13975). The word to the caravan master goes the
+// ordinary way (he is the source of the credit); this takes over from there: the bot climbs on the kodo that was called for it
+// and shoots at the raiders from the seat of the guard. True while the bot is busy with that.
+bool BotLifeMgr::RideCaravan(Player* bot, BotLifeInfo& t, uint32 now)
+{
+    static constexpr uint32 kRides[][2] = { { 13949, 34430 }, { 13975, 34577 }, { 29109, 52209 }, { 29111, 52314 } };   // quest, kodo
+    static constexpr uint32 kShoot = 65479;
+    if (!bot->IsAlive() || (bot->GetMapId() != 1 && bot->GetMapId() != 0))   // the bat flies on map 0
+        return false;
+    if (Unit* seat = bot->GetVehicleBase())
+    {
+        // on the Forsaken Bat of Iterating Upon Success: the concoction on the murlocs below, and home
+        // when the quest is complete (the bat goes home by itself after four minutes)
+        if (seat->GetEntry() == 44821 && bot->GetMapId() == 0)
+        {
+            if (now - t.vehicleCastAt < 2000)
+                return true;
+            t.vehicleCastAt = now;
+            if (bot->GetQuestStatus(26998) != QUEST_STATUS_INCOMPLETE)
+            {
+                seat->CastSpell(seat, 83594, false);   // Go Home
+                return true;
+            }
+            Creature* target = nullptr;
+            for (uint32 entry : { 1768u, 1908u, 46574u })   // Vile Fin Tidehunter, Vile Fin Oracle
+            {
+                std::list<Creature*> list;
+                seat->GetCreatureListWithEntryInGrid(list, entry, 70.0f);
+                for (Creature* c : list)
+                    if (c->IsAlive() && (!target || seat->GetExactDist(c) < seat->GetExactDist(target)))
+                        target = c;
+            }
+            if (target)
+                seat->CastSpell(target->GetPositionX(), target->GetPositionY(), target->GetPositionZ(), 83573, false);   // Blight Concoction
+            return true;
+        }
+        // Riding Shotgun, The Hotseat, Riding Shotgun of the Mor'shan caravan, the Master Caravan Kodo
+        if (seat->GetEntry() != 34438 && seat->GetEntry() != 34582 && seat->GetEntry() != 52210 && seat->GetEntry() != 52314)
+            return false;
+        if (now - t.vehicleCastAt < 1500)
+            return true;
+        Creature* target = nullptr;
+        for (uint32 entry : { 34487u, 34594u, 52338u })   // Razormane Raider, Burning Blade Raider, Burning Blade Attacker
+        {
+            std::list<Creature*> list;
+            seat->GetCreatureListWithEntryInGrid(list, entry, 45.0f);
+            for (Creature* c : list)
+                if (c->IsAlive() && seat->IsValidAttackTarget(c) && (!target || seat->GetExactDist(c) < seat->GetExactDist(target)))
+                    target = c;
+        }
+        if (target)
+        {
+            seat->CastSpell(target, kShoot, false);
+            t.vehicleCastAt = now;
+        }
+        return true;
+    }
+    for (auto const& ride : kRides)
+    {
+        if (bot->GetQuestStatus(ride[0]) != QUEST_STATUS_INCOMPLETE)
+            continue;
+        std::list<Creature*> list;
+        bot->GetCreatureListWithEntryInGrid(list, ride[1], 60.0f);
+        Creature* kodo = nullptr;
+        for (Creature* c : list)
+        {
+            TempSummon* summon = c->ToTempSummon();
+            if (c->IsAlive() && summon && summon->GetSummonerGUID() == bot->GetGUID() && c->HasFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_SPELLCLICK))
+                kodo = c;
+        }
+        if (!kodo)
+            continue;
+        if (bot->GetExactDist(kodo) > 6.0f)
+        {
+            // a few steps from the caravan master: straight to it, the plan of the bot stays as it is
+            if (!bot->isMoving())
+                bot->GetMotionMaster()->MovePoint(0, kodo->GetPositionX(), kodo->GetPositionY(), kodo->GetPositionZ());
+            return true;
+        }
+        bot->StopMoving();
+        bot->SetFacingToObject(kodo);
+        if (IsWalker(bot))
+            BL_LOG_INFO("playerbots", "WALK {} quest {}: climbs on {} ({})", bot->GetName(), ride[0], kodo->GetName(), kodo->GetEntry());
+        kodo->HandleSpellClick(bot);
+        t.interactUntil = now + 3000;
+        return true;
+    }
+    return false;
+}
+
+// encounters whose course depends on a click the player has to make: (quest, spell-click creature).
+// 24814 An Ancient Enemy: the Fires of the Seas (38542) feed Zar'jira; stamping them out (spell click 73296) frees Vol'jin's friends.
+bool BotLifeMgr::ClickEventCreature(Player* bot, BotLifeInfo& t, uint32 now)
+{
+    static constexpr std::pair<uint32, uint32> kEvents[] = { { 24814, 38542 } };
+    for (auto const& ev : kEvents)
+    {
+        if (bot->GetQuestStatus(ev.first) != QUEST_STATUS_INCOMPLETE)
+            continue;
+        std::list<Creature*> found;
+        bot->GetCreatureListWithEntryInGrid(found, ev.second, 80.0f);
+        Creature* best = nullptr;
+        for (Creature* c : found)
+        {
+            if (!c->IsAlive() || !c->HasFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_SPELLCLICK) || c->HasFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE))
+                continue;
+            auto it = t.interacted.find(c->GetGUID());
+            if (it != t.interacted.end() && it->second > now)
+                continue;   // clicked a moment ago
+            if (!best || bot->GetExactDist(c) < bot->GetExactDist(best))
+                best = c;
+        }
+        if (!best)
+            continue;
+        if (bot->GetExactDist(best) > 7.0f)
+        {
+            SetDest(t, bot->GetMapId(), best->GetPositionX(), best->GetPositionY(), best->GetPositionZ(), 4.0f);
+            return Travel(bot, t, now);
+        }
+        bot->StopMoving();
+        bot->SetFacingToObject(best);
+        if (t.interacted.size() > 32)
+            t.interacted.clear();
+        t.interacted[best->GetGUID()] = now + 15000;
+        BL_LOG_INFO("playerbots", "BotLife {}: clicks {} ({}) for quest {} (event creature)", bot->GetName(), best->GetName(), best->GetEntry(), ev.first);
+        best->HandleSpellClick(bot);
+        t.interactUntil = now + 2500;
+        return true;
+    }
+    return false;
+}
+
+bool BotLifeMgr::PickObjectiveDest(Player* bot, BotLifeInfo& t, Quest const* quest)
+{
+    t.useGo.Clear();
+    t.questPoint = false;
+    // a place to visit - walk into the area trigger, the trigger check does the rest
+    auto toTrigger = [&]() -> bool
+    {
+        BotLifeSpawn trigger;
+        if (!NearestQuestTrigger(bot, quest->GetQuestId(), trigger))
+            return false;
+        SetDest(t, trigger.map, trigger.x, trigger.y, trigger.z, 2.0f);
+        t.questPoint = true;
+        return true;
+    };
+    if (VehicleQuest const* dq = DriveQuest(quest->GetQuestId()))   // (vehicledrive) to the vehicles; the mount step takes over there
+    {
+        BotLifeSpawn spot;
+        if (!NearestSpawn(bot, std::vector<uint32>{ dq->vehicleEntry }, false, spot, MAX_TRAVEL_DIST))
+            return false;
+        SetDest(t, spot.map, spot.x, spot.y, spot.z, 5.0f);
+        return true;
+    }
+    if ((quest->GetObjectives().empty() && quest->GetQuestId() == 14154) || quest->GetQuestId() == 14293)   // the server completes it, wait here
+    {
+
+        if (!bot->HasAura(68218) && !bot->HasAura(66894) && bot->GetQuestStatus(14154) == QUEST_STATUS_INCOMPLETE)
+        {
+            bot->CastSpell(bot, 66894, true);
+            BL_LOG_INFO("playerbots", "WALK {} quest 14154: prison timer missing, cast 66894, aura 68218 now {}", bot->GetName(), bot->HasAura(68218));
+        }
+        SetDest(t, bot->GetMapId(), bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ(), 2.0f);
+        return true;
+    }
+    if (quest->GetObjectives().empty())
+    {
+        // the item of the quest completes it - at a spell focus, on a creature, or right here
+        if (_questUse.count(quest->GetQuestId()))
+        {
+            std::vector<uint32> creatures, objects;
+            bool const here = AddQuestUseSpots(quest, 0, creatures, objects);
+            BotLifeSpawn spot;
+            if ((!objects.empty() && NearestSpawn(bot, objects, true, spot, MAX_TRAVEL_DIST))
+                || (!creatures.empty() && NearestSpawn(bot, creatures, false, spot, MAX_TRAVEL_DIST)))
+            {
+                SetDest(t, spot.map, spot.x, spot.y, spot.z, 10.0f);
+                return true;
+            }
+            if (!here)
+                return false;
+            SetDest(t, bot->GetMapId(), bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ(), 2.0f);
+            return true;
+        }
+        if (toTrigger())
+            return true;
+        // an event completes it - to the NPC or the object behind it
+        std::vector<uint32> creatures, objects;
+        QuestEventSpots(quest->GetQuestId(), creatures, objects);
+        BotLifeSpawn spot;
+        if ((!objects.empty() && NearestSpawn(bot, objects, true, spot, MAX_TRAVEL_DIST))
+            || (!creatures.empty() && NearestSpawn(bot, creatures, false, spot, MAX_TRAVEL_DIST)))
+        {
+            SetDest(t, spot.map, spot.x, spot.y, spot.z, 10.0f);
+            return true;
+        }
+        return false;
+    }
+    for (QuestObjective const& obj : quest->GetObjectives())
+    {
+        if (bot->IsQuestObjectiveComplete(quest, obj))
+            continue;
+        if (obj.Type == QUEST_OBJECTIVE_AREATRIGGER)
+            return toTrigger();
+        if (obj.Type == QUEST_OBJECTIVE_LEARNSPELL)
+            return false;   // the spell comes with a level this bot does not have yet
+
+        std::vector<uint32> creatures;
+        std::vector<uint32> objects;
+        bool anywhere = false;
+        if (obj.Type == QUEST_OBJECTIVE_MONSTER)
+        {
+            creatures.push_back(obj.ObjectID);
+            auto kc = _killCreditSources.find(obj.ObjectID);
+            if (kc != _killCreditSources.end())
+                creatures.insert(creatures.end(), kc->second.begin(), kc->second.end());
+            auto credit = _creditSources.find(obj.ObjectID);
+            if (credit != _creditSources.end())
+                for (BotLifeCreditSource const& src : credit->second)
+                    creatures.push_back(src.creature);
+            if (AddQuestHelperSpots(quest, obj.ObjectID, creatures, objects))
+                anywhere = true;
+            if (auto ac = _approachCredits.find(obj.ObjectID); ac != _approachCredits.end())   // walk up to it
+                creatures.insert(creatures.end(), ac->second.begin(), ac->second.end());
+            auto co = _creditObjects.find(obj.ObjectID);   // (an object to open)
+            if (co != _creditObjects.end())
+                objects.insert(objects.end(), co->second.begin(), co->second.end());
+            AddEquipChests(bot, obj.ObjectID, objects);
+            AddToolDropSpots(bot, obj.ObjectID, creatures);
+        }
+        else if (obj.Type == QUEST_OBJECTIVE_ITEM)
+        {
+            auto cs = _itemCreatureSources.find(obj.ObjectID);
+            if (cs != _itemCreatureSources.end())
+                creatures = cs->second;
+            AddItemVendors(bot, obj.ObjectID, creatures);
+            auto ic = _itemClickSources.find(obj.ObjectID);   // (a creature to click)
+            if (ic != _itemClickSources.end())
+                creatures.insert(creatures.end(), ic->second.begin(), ic->second.end());
+            auto itk = _itemTalkSources.find(obj.ObjectID);   // (an NPC that hands it out)
+            if (itk != _itemTalkSources.end())
+                for (BotLifeCreditSource const& src : itk->second)
+                    creatures.push_back(src.creature);
+            anywhere = AddQuestUseSpots(quest, obj.ObjectID, creatures, objects, bot);   // (bot - a tool to fetch)
+            auto gs = _itemGoSources.find(obj.ObjectID);
+            if (gs != _itemGoSources.end())
+                objects = gs->second;
+        }
+        else if (obj.Type == QUEST_OBJECTIVE_TALKTO)
+            creatures.push_back(obj.ObjectID);   // somebody to talk to
+        else if (obj.Type == QUEST_OBJECTIVE_GAMEOBJECT)
+            objects.push_back(obj.ObjectID);
+
+        BotLifeSpawn creatureSpawn, goSpawn;
+        bool hasCreature = !creatures.empty() && NearestSpawn(bot, creatures, false, creatureSpawn, MAX_TRAVEL_DIST);
+        bool hasGo = !objects.empty() && NearestSpawn(bot, objects, true, goSpawn, MAX_TRAVEL_DIST);
+        if (!hasCreature && !hasGo)
+        {
+            if (!anywhere)
+                return toTrigger();   // no creature or object for this objective: its trigger
+            // made with the item of the quest, right here
+            SetDest(t, bot->GetMapId(), bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ(), 2.0f);
+            return true;
+        }
+
+        BotLifeSpawn dest;
+        if (hasGo && (!hasCreature || bot->GetExactDist2d(goSpawn.x, goSpawn.y) < bot->GetExactDist2d(creatureSpawn.x, creatureSpawn.y)))
+            dest = goSpawn;
+        else
+            dest = creatureSpawn;
+
+        // after a retarget pick one of the other spawns instead of the nearest
+        if (t.questRetarget && !creatures.empty() && dest.entry == creatureSpawn.entry)
+        {
+            auto it = _creatureSpawns.find(creatureSpawn.entry);
+            if (it != _creatureSpawns.end() && it->second.size() > 1)
+            {
+                std::vector<BotLifeSpawn const*> near;
+                for (BotLifeSpawn const& s : it->second)
+                    if (s.map == bot->GetMapId() && bot->GetExactDist2d(s.x, s.y) < 800.0f)
+                        near.push_back(&s);
+                if (!near.empty())
+                    dest = *near[urand(0, near.size() - 1)];
+            }
+        }
+
+        SetDest(t, dest.map, dest.x, dest.y, dest.z, 20.0f);
+        return true;
+    }
+    return toTrigger();   // nothing to fight or use: the quest's area trigger, if it has one
+}
+
+// another spawn of something an open objective needs - a creature to kill or to loot, an object to
+// open - 60 to 700 yd from here; one of the six nearest, so that the bots of one quest spread over its area.
+bool BotLifeMgr::PickRoamDest(Player* bot, BotLifeInfo& t, Quest const* quest)
+{
+    std::vector<std::pair<float, BotLifeSpawn const*>> near;
+    float const bx = bot->GetPositionX(), by = bot->GetPositionY();
+    auto collect = [&](std::unordered_map<uint32, std::vector<BotLifeSpawn>> const& store, uint32 entry)
+    {
+        auto it = store.find(entry);
+        if (it == store.end())
+            return;
+        for (BotLifeSpawn const& s : it->second)
+        {
+            if (s.map != bot->GetMapId())
+                continue;
+            float const d = Dist2d(bx, by, s.x, s.y);
+            if (d >= 60.0f && d <= 700.0f)
+                near.emplace_back(d, &s);
+        }
+    };
+    for (QuestObjective const& obj : quest->GetObjectives())
+    {
+        if (bot->IsQuestObjectiveComplete(quest, obj))
+            continue;
+        if (obj.Type == QUEST_OBJECTIVE_MONSTER)
+        {
+            collect(_creatureSpawns, obj.ObjectID);
+            auto kc = _killCreditSources.find(obj.ObjectID);
+            if (kc != _killCreditSources.end())
+                for (uint32 entry : kc->second)
+                    collect(_creatureSpawns, entry);
+            auto credit = _creditSources.find(obj.ObjectID);
+            if (credit != _creditSources.end())
+                for (BotLifeCreditSource const& src : credit->second)
+                    collect(_creatureSpawns, src.creature);
+        }
+        else if (obj.Type == QUEST_OBJECTIVE_ITEM)
+        {
+            auto cs = _itemCreatureSources.find(obj.ObjectID);
+            if (cs != _itemCreatureSources.end())
+                for (uint32 entry : cs->second)
+                    collect(_creatureSpawns, entry);
+            auto ic = _itemClickSources.find(obj.ObjectID);
+            if (ic != _itemClickSources.end())
+                for (uint32 entry : ic->second)
+                    collect(_creatureSpawns, entry);
+            auto itk = _itemTalkSources.find(obj.ObjectID);
+            if (itk != _itemTalkSources.end())
+                for (BotLifeCreditSource const& src : itk->second)
+                    collect(_creatureSpawns, src.creature);
+            auto gs = _itemGoSources.find(obj.ObjectID);
+            if (gs != _itemGoSources.end())
+                for (uint32 entry : gs->second)
+                    collect(_goSpawns, entry);
+        }
+        else if (obj.Type == QUEST_OBJECTIVE_GAMEOBJECT)
+            collect(_goSpawns, obj.ObjectID);
+    }
+    if (near.empty())
+        return false;
+    t.questPoint = false;
+    size_t const pool = std::min<size_t>(near.size(), 6);
+    std::partial_sort(near.begin(), near.begin() + pool, near.end(), [](auto const& a, auto const& b) { return a.first < b.first; });
+    BotLifeSpawn const* pick = near[urand(0, uint32(pool) - 1)].second;
+    SetDest(t, pick->map, pick->x, pick->y, pick->z, 20.0f);
+    return true;
+}
+
+bool BotLifeMgr::EngageQuestCreature(PlayerbotAI* botAI, BotLifeInfo& t, uint32 now)
+{
+    Player* bot = botAI->GetBot();
+    Quest const* quest = sObjectMgr->GetQuestTemplate(t.questId);
+    if (!quest)
+        return false;
+    // a quest played from a vehicle the bot climbs on is never fought on foot - the pack around the
+    // Rebel Cannons killed the bot before it could climb on (the vehicle step runs earlier in the tick)
+    for (VehicleQuest const& q : VehicleQuests())
+        if (q.mount && q.questId == quest->GetQuestId())
+            return false;
+
+    // Powering our Defenses (8490): standing within 10 yards of the Infused Crystal starts two waves of Enraged Wraiths
+    // that attack it (198 hp, script npc_infused_crystal); the quest fails when it dies. The player pulls the wraiths
+    // off it: fight them (the ones near the crystal first), never leave it, and wait out the 60 seconds next to it.
+    if (quest->GetQuestId() == QUEST_POWERING_OUR_DEFENSES)
+    {
+        bool openKill = false;
+        for (QuestObjective const& obj : quest->GetObjectives())
+            if (obj.Type == QUEST_OBJECTIVE_MONSTER && !bot->IsQuestObjectiveComplete(quest, obj))
+                openKill = true;
+        Creature* crystal = openKill ? bot->FindNearestCreature(NPC_INFUSED_CRYSTAL, 40.0f, true) : nullptr;
+        if (crystal)
+        {
+            Creature* wraith = nullptr;
+            float bestDist = 0.0f;
+            std::list<Creature*> wraiths;
+            crystal->GetCreatureListWithEntryInGrid(wraiths, NPC_ENRAGED_WRAITH_8490, 25.0f);
+            for (Creature* w : wraiths)
+            {
+                if (!w->IsAlive() || !bot->IsValidAttackTarget(w))
+                    continue;
+                float const d = w->GetExactDist(crystal);
+                if (!wraith || d < bestDist)
+                {
+                    wraith = w;
+                    bestDist = d;
+                }
+            }
+            if (wraith)
+            {
+                Creature* cur = t.questTarget.IsEmpty() ? nullptr : ObjectAccessor::GetCreature(*bot, t.questTarget);
+                if (!cur || !cur->IsAlive() || cur->GetEntry() != NPC_ENRAGED_WRAITH_8490)
+                {
+                    t.questTarget = wraith->GetGUID();
+                    t.questTargetSince = now;
+                    Count(BLC_QUEST_ENGAGE);
+                    if (_debug)
+                        BL_LOG_INFO("playerbots", "BotLife {}: engages for quest {} (lvl {})", botAI->GetBot()->GetName(), t.questId, uint32(botAI->GetBot()->GetLevel()));
+                }
+            }
+            else if (!bot->IsInCombat())
+            {
+                // no wraith up: stay within 10 yards of the crystal (the next wave and the timer need us there)
+                if (bot->GetExactDist(crystal) > 7.0f)
+                {
+                    if (!bot->isMoving() || now - t.lastMoveOrder > 3000)
+                    {
+                        bot->GetMotionMaster()->MovePoint(0, crystal->GetPositionX(), crystal->GetPositionY(), crystal->GetPositionZ(), true);
+                        t.lastMoveOrder = now;
+                    }
+                }
+                else
+                    bot->StopMoving();
+                return true;
+            }
+        }
+    }
+
+    Creature* target = t.questTarget.IsEmpty() ? nullptr : ObjectAccessor::GetCreature(*bot, t.questTarget);
+    if (target && (!target->IsAlive() || target->IsInEvadeMode() || (target->HasLootRecipient() && !target->IsTappedBy(bot))))
+        target = nullptr;
+    if (target && now - t.questTargetSince > 25000)
+    {
+        // could not get into a fight with it (unreachable, immune, ...)
+        t.badQuestTargets[target->GetGUID()] = now + 5 * MINUTE * IN_MILLISECONDS;
+        Count(BLC_QUEST_ENGAGE_FAIL);
+        target = nullptr;
+    }
+
+    if (!target)
+    {
+        t.questTarget.Clear();
+        if (now < t.nextQuestTargetSearch)
+            return false;
+        t.nextQuestTargetSearch = now + 3000;
+        if (t.badQuestTargets.size() > 32)
+            t.badQuestTargets.clear();
+
+        // "learn the spell, then use it": the spell of a learn objective this bot has
+        bool learned = false;
+        for (QuestObjective const& obj : quest->GetObjectives())
+            if (obj.Type == QUEST_OBJECTIVE_LEARNSPELL && bot->HasSpell(obj.ObjectID))
+                learned = true;
+        // creatures for the objectives that are still open
+        std::vector<uint32> entries;
+        for (QuestObjective const& obj : quest->GetObjectives())
+        {
+            if (bot->IsQuestObjectiveComplete(quest, obj))
+                continue;
+            if (obj.Type == QUEST_OBJECTIVE_MONSTER)
+            {
+                entries.push_back(obj.ObjectID);
+                auto kc = _killCreditSources.find(obj.ObjectID);
+                if (kc != _killCreditSources.end())
+                    entries.insert(entries.end(), kc->second.begin(), kc->second.end());
+                // practice targets - the credit comes when a spell of ours hits them
+                auto credit = _creditSources.find(obj.ObjectID);
+                if (credit != _creditSources.end())
+                    for (BotLifeCreditSource const& src : credit->second)
+                        if (src.fight || (src.spell && (learned || KnowsQuestSpell(bot, src.spell))))
+                            entries.push_back(src.creature);
+                // the creatures that feed a helper standing here
+                auto qu = _questUse.find(quest->GetQuestId());
+                if (qu != _questUse.end())
+                    for (BotLifeQuestUse const& use : qu->second)
+                        if (use.credit == uint32(obj.ObjectID) && bot->FindNearestCreature(use.credit, 30.0f, true))
+                            entries.insert(entries.end(), use.creatures.begin(), use.creatures.end());
+                AddToolDropSpots(bot, obj.ObjectID, entries);   // the creatures that drop the tool
+            }
+            else if (obj.Type == QUEST_OBJECTIVE_ITEM)
+            {
+                auto cs = _itemCreatureSources.find(obj.ObjectID);
+                if (cs != _itemCreatureSources.end())
+                    entries.insert(entries.end(), cs->second.begin(), cs->second.end());
+                auto qu = _questUse.find(quest->GetQuestId());   // a creature that drops a tool
+                if (qu != _questUse.end())
+                    for (BotLifeQuestUse const& use : qu->second)
+                        if (use.tool && use.makes == uint32(obj.ObjectID) && !bot->HasItemCount(use.item, 1))
+                        {
+                            auto ts = _itemCreatureSources.find(use.item);
+                            if (ts != _itemCreatureSources.end())
+                                entries.insert(entries.end(), ts->second.begin(), ts->second.end());
+                        }
+            }
+        }
+        // a creature whose corpse the item of the quest is used on
+        {
+            auto qu = _questUse.find(quest->GetQuestId());
+            if (qu != _questUse.end())
+                for (BotLifeQuestUse const& use : qu->second)
+                    if (use.corpse)
+                        entries.insert(entries.end(), use.creatures.begin(), use.creatures.end());
+        }
+        // an escort - what attacks the one the bot walks with
+        if (quest->GetObjectives().empty())
+        {
+            auto qe = _questEventSources.find(quest->GetQuestId());
+            if (qe != _questEventSources.end())
+                for (BotLifeCreditSource const& src : qe->second)
+                {
+                    if (!src.follow || target)
+                        continue;
+                    Creature* escort = bot->FindNearestCreature(src.creature, 40.0f, true);
+                    if (!escort || !escort->IsInCombat())
+                        continue;
+                    for (Unit* attacker : escort->getAttackers())
+                        if (Creature* c = attacker ? attacker->ToCreature() : nullptr)
+                            if (c->IsAlive() && bot->IsValidAttackTarget(c))
+                            {
+                                target = c;
+                                break;
+                            }
+                }
+        }
+        // a quest without objectives that a kill completes
+        if (quest->GetObjectives().empty())
+        {
+            auto qe = _questEventSources.find(quest->GetQuestId());
+            if (qe != _questEventSources.end())
+                for (BotLifeCreditSource const& src : qe->second)
+                    if (src.fight)
+                        entries.push_back(src.creature);
+        }
+        float best = 0.0f;
+        for (uint32 entry : entries)
+        {
+            std::list<Creature*> list;
+            bot->GetCreatureListWithEntryInGrid(list, entry, 70.0f);
+            for (Creature* c : list)
+            {
+                // why is Zar'jira not chosen?
+                if (entry == 38306)
+                {
+                    uint32& nextLog = t.zjDiagNext;
+                    if (now >= nextLog)
+                    {
+                        nextLog = now + 15000;
+                        BL_LOG_INFO("playerbots", "BotLife {}: engage diag Zar'jira: alive {} evade {} validAttack {} lootRecipient {} tappedByBot {} levelGap {} avoided {} flags {:#x} dist {:.0f}",
+                            bot->GetName(), c->IsAlive() ? 1 : 0, c->IsInEvadeMode() ? 1 : 0, bot->IsValidAttackTarget(c) ? 1 : 0, c->HasLootRecipient() ? 1 : 0,
+                            c->IsTappedBy(bot) ? 1 : 0, int32(c->GetLevel()) - int32(bot->GetLevel()), IsAvoidedTarget(bot, c) ? 1 : 0, c->GetUInt32Value(UNIT_FIELD_FLAGS), bot->GetExactDist(c));
+                    }
+                }
+                if (!c->IsAlive() || c->IsInEvadeMode() || !bot->IsValidAttackTarget(c))
+                    continue;
+                if (c->HasLootRecipient() && !c->IsTappedBy(bot))
+                    continue;
+                if (int32(c->GetLevel()) - int32(bot->GetLevel()) > 4 || IsAvoidedTarget(bot, c))
+                    continue;
+                auto bad = t.badQuestTargets.find(c->GetGUID());
+                if (bad != t.badQuestTargets.end() && now < bad->second)
+                    continue;
+                float d = bot->GetExactDist(c);
+                if (!target || d < best)
+                {
+                    target = c;
+                    best = d;
+                }
+            }
+        }
+        if (!target)
+            return false;
+        t.questTarget = target->GetGUID();
+        t.questTargetSince = now;
+        Count(BLC_QUEST_ENGAGE);
+        if (_debug)
+            BL_LOG_INFO("playerbots", "BotLife {}: engages for quest {} (lvl {})", botAI->GetBot()->GetName(), t.questId, uint32(botAI->GetBot()->GetLevel()));
+    }
+
+    botAI->GetAiObjectContext()->GetValue<Unit*>("current target")->Set(target);
+    bot->SetSelection(target->GetGUID());
+    // casters and hunters open from range; chasing into melee kept them moving so they never cast
+    bool ranged = PlayerBotSpec::IsRanged(bot);
+    // a target that does not fight back (practice target, neutral creature outside its
+    // aggro range) never puts a caster in combat, and out of combat the bot casts nothing. After 6 seconds without a
+    // hit: walk in and open with a melee swing, the fight that follows brings the spells.
+    if (ranged && now - t.questTargetSince > 6000 && !target->IsInCombat() && target->IsFullHealth())
+        ranged = false;
+    if (bot->GetVictim() != target || (!ranged && !bot->HasUnitState(UNIT_STATE_MELEE_ATTACKING)))
+        bot->Attack(target, !ranged);
+    // a target that already fights somebody else (our own pet, a creature it was sent to attack) does not turn to the bot,
+    // and Attack() alone does not put a player in combat: a caster or hunter stood in range without a single spell until the
+    // target was dropped. Join that fight from where it stands; the threat entry keeps the bot in combat. The fight of a
+    // player outside the group is left alone.
+    if (ranged && !bot->IsInCombat() && target->IsInCombat() && target->GetVictim() && target->GetVictim() != bot
+        && target->GetThreatManager().CanHaveThreatList() && bot->IsWithinDistInMap(target, 30.0f) && bot->IsWithinLOSInMap(target))
+    {
+        Player* other = target->GetVictim()->GetCharmerOrOwnerPlayerOrPlayerItself();
+        if (!other || other == bot || bot->IsInSameGroupWith(other))
+        {
+            if (_debug)
+                BL_LOG_INFO("playerbots", "BotLife {}: joins the fight of {} against {} for quest {}", bot->GetName(), target->GetEntry(),
+                    target->GetVictim()->GetEntry(), t.questId);
+            bot->CombatStart(target);
+            target->GetThreatManager().AddThreat(bot, 0.0f);
+        }
+    }
+    // a practice target gives its credit for one spell: use that one
+    if (now >= t.nextQuestSpell)
+    {
+        t.nextQuestSpell = now + 2500;
+        uint32 questSpell = 0;
+        for (QuestObjective const& obj : quest->GetObjectives())
+        {
+            if (questSpell || obj.Type != QUEST_OBJECTIVE_MONSTER || bot->IsQuestObjectiveComplete(quest, obj))
+                continue;
+            auto credit = _creditSources.find(obj.ObjectID);
+            if (credit == _creditSources.end())
+                continue;
+            for (BotLifeCreditSource const& src : credit->second)
+                if (src.creature == target->GetEntry() && src.spell && KnowsQuestSpell(bot, src.spell))
+                {
+                    questSpell = src.spell;
+                    break;
+                }
+            // the credit comes from something the learned spell triggers (Seal of Command -> its hit): use the learned one
+            if (!questSpell)
+                for (QuestObjective const& learn : quest->GetObjectives())
+                    if (learn.Type == QUEST_OBJECTIVE_LEARNSPELL && bot->HasSpell(learn.ObjectID))
+                        questSpell = learn.ObjectID;
+        }
+        if (SpellInfo const* spellInfo = questSpell ? sSpellMgr->GetSpellInfo(questSpell) : nullptr)
+        {
+            if (!spellInfo->IsPositive())
+                botAI->CastSpell(questSpell, target);
+            else if (!bot->HasAura(questSpell))
+                bot->CastSpell(bot, questSpell, false);   // a seal: on ourselves, the hits do the rest
+        }
+    }
+    // a quest spell that works around the bot itself (Arcane Torrent on the Mana Wyrms) needs the bot
+    // next to its target, a caster as well
+    if (ranged)
+        for (QuestObjective const& obj : quest->GetObjectives())
+        {
+            auto credit = obj.Type == QUEST_OBJECTIVE_MONSTER ? _creditSources.find(obj.ObjectID) : _creditSources.end();
+            if (credit == _creditSources.end())
+                continue;
+            for (BotLifeCreditSource const& src : credit->second)
+                if (src.creature == target->GetEntry() && src.spell && KnowsQuestSpell(bot, src.spell))
+                    if (SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(src.spell))
+                        if (spellInfo->GetMaxRange(false) < 10.0f)
+                            ranged = false;
+        }
+    // Auto Shot (or the wand) left on after the last fight counts as a cast, and this core does not chase during a cast: a hunter
+    // stood still for minutes with its next target out of range. Three seconds without a fight: it hits nothing, stop it.
+    if (now - t.questTargetSince > 3000 && !bot->IsInCombat())
+        if (Spell* repeat = bot->GetCurrentSpell(CURRENT_AUTOREPEAT_SPELL))
+        {
+            if (_debug)
+                BL_LOG_INFO("playerbots", "BotLife {}: stops auto repeat spell {}, target {} at {:.0f} yd", bot->GetName(),
+                    repeat->GetSpellInfo()->Id, target->GetEntry(), bot->GetExactDist(target));
+            bot->InterruptSpell(CURRENT_AUTOREPEAT_SPELL);
+        }
+    if (!bot->isMoving() || now - t.lastMoveOrder > 2000)
+    {
+        bot->GetMotionMaster()->MoveChase(target, ranged ? 25.0f : 0.0f);
+        t.lastMoveOrder = now;
+    }
+    return true;
+}
+
+uint32 BotLifeMgr::QuestProgressValue(Player* bot, Quest const* quest) const
+{
+    uint32 value = 0;
+    for (QuestObjective const& obj : quest->GetObjectives())
+    {
+        if (obj.Type == QUEST_OBJECTIVE_ITEM)
+            value += bot->GetItemCount(obj.ObjectID, false);
+        else
+            value += bot->GetQuestObjectiveCounter(obj.ID);
+    }
+    return value;
+}
+
+void BotLifeMgr::FindQuestObject(Player* bot, BotLifeInfo& t)
+{
+    Quest const* quest = sObjectMgr->GetQuestTemplate(t.questId);
+    if (!quest)
+        return;
+    // an object whose use completes a quest without objectives
+    auto qo = quest->GetObjectives().empty() ? _questEventObjects.find(quest->GetQuestId()) : _questEventObjects.end();
+    if (qo != _questEventObjects.end())
+        for (uint32 entry : qo->second)
+        {
+            GameObject* go = bot->FindNearestGameObject(entry, 50.0f);
+            if (!go || !go->isSpawned() || go->getLootState() != GO_READY)
+                continue;
+            auto used = t.usedGos.find(go->GetGUID());
+            if (used != t.usedGos.end() && getMSTime() < used->second)
+                continue;
+            t.useGo = go->GetGUID();
+            return;
+        }
+    for (QuestObjective const& obj : quest->GetObjectives())
+    {
+        if (bot->IsQuestObjectiveComplete(quest, obj))
+            continue;
+        std::vector<uint32> entries;
+        if (obj.Type == QUEST_OBJECTIVE_ITEM)
+        {
+            auto sources = _itemGoSources.find(obj.ObjectID);
+            if (sources != _itemGoSources.end())
+                entries = sources->second;
+            auto qu = _questUse.find(quest->GetQuestId());   // the chest of a tool to fetch
+            if (qu != _questUse.end())
+                for (BotLifeQuestUse const& use : qu->second)
+                    if (use.tool && use.makes == uint32(obj.ObjectID) && !bot->HasItemCount(use.item, 1))
+                    {
+                        auto ts = _itemGoSources.find(use.item);
+                        if (ts != _itemGoSources.end())
+                            entries.insert(entries.end(), ts->second.begin(), ts->second.end());
+                    }
+        }
+        else if (obj.Type == QUEST_OBJECTIVE_GAMEOBJECT)
+            entries.push_back(obj.ObjectID);   // an object to use
+        else if (obj.Type == QUEST_OBJECTIVE_MONSTER)
+        {
+            auto co = _creditObjects.find(obj.ObjectID);   // an object that gives the credit
+            if (co != _creditObjects.end())
+                entries = co->second;
+            AddEquipChests(bot, obj.ObjectID, entries);    // a chest with an item to put on
+        }
+        if (entries.empty())
+            continue;
+        GameObject* best = nullptr;
+        float bestDist = 50.0f;
+        for (uint32 entry : entries)
+        {
+            GameObject* go = bot->FindNearestGameObject(entry, 50.0f);
+            if (!go || !go->isSpawned() || go->getLootState() != GO_READY)
+                continue;
+            auto used = t.usedGos.find(go->GetGUID());
+            if (used != t.usedGos.end() && getMSTime() < used->second)
+                continue;
+            float d = bot->GetExactDist(go);
+            if (d < bestDist)
+            {
+                best = go;
+                bestDist = d;
+            }
+        }
+        if (best)
+        {
+            t.useGo = best->GetGUID();
+            return;
+        }
+    }
+}
+
+bool BotLifeMgr::UseQuestObject(Player* bot, BotLifeInfo& t, uint32 now)
+{
+    GameObject* go = ObjectAccessor::GetGameObject(*bot, t.useGo);
+    if (!go || !go->isSpawned() || go->getLootState() != GO_READY)
+    {
+        t.useGo.Clear();
+        return false;
+    }
+    if (bot->GetExactDist(go) > INTERACTION_DISTANCE - 1.0f)
+    {
+        if (!bot->isMoving() || now - t.lastMoveOrder > 3000)
+        {
+            bot->GetMotionMaster()->MovePoint(0, go->GetPositionX(), go->GetPositionY(), go->GetPositionZ(), true);
+            t.lastMoveOrder = now;
+        }
+        return true;
+    }
+
+    bot->StopMoving();
+    ObjectGuid guid = go->GetGUID();
+    // the same object is not opened again for a while (it may hold nothing for us and stay ready)
+    if (t.usedGos.size() > 32)
+        t.usedGos.clear();
+    t.usedGos[guid] = now + 5 * MINUTE * IN_MILLISECONDS;
+    // at a Runeforge of Acherus a death knight engraves its weapon - the engraving gives the credit
+    if (go->GetEntry() == GO_ACHERUS_RUNEFORGE && t.questId == QUEST_DK_RUNEFORGING)
+    {
+        DeathKnightWeapon(bot);
+        bot->CastSpell(bot, SPELL_RUNEFORGING_CREDIT, true);
+        Count(BLC_LOOT_GO);
+        t.useGo.Clear();
+        return true;
+    }
+    if (go->GetGoType() != GAMEOBJECT_TYPE_CHEST)
+    {
+        // not a chest - using it is the objective (a goober gives the credit in GameObject::Use)
+        go->Use(bot);
+        // an object whose gossip hands the item out - pick its first option, as a player does
+        if (_gossipItemObjects.count(go->GetEntry()) && go->AI())
+            go->AI()->OnGossipSelect(bot, go->GetGOInfo()->GetGossipMenuId(), 0);
+        Count(BLC_LOOT_GO);
+        t.useGo.Clear();
+        return true;
+    }
+    bot->SendLoot(guid, LOOT_CORPSE);
+    if (bot->GetLootGUID() == guid)
+    {
+        Loot* loot = &go->loot;
+        uint32 maxSlot = std::min<uint32>(uint32(loot->items.size() + loot->quest_items.size()), 16);
+        for (uint32 slot = 0; slot < maxSlot; ++slot)
+        {
+            LootItem* item = loot->LootItemInSlot(slot, bot);
+            if (!item || item->is_looted || !BotMayTakeLoot(bot, loot, item))
+                continue;
+            bot->StoreLootItem(uint8(slot), loot);
+            Count(BLC_LOOT_ITEM);
+        }
+        Count(BLC_LOOT_GO);
+        bot->GetSession()->DoLootRelease(guid);
+    }
+    t.useGo.Clear();
+    return true;
+}
+
+// what a client does with a gossip window - open it and pick the conversation option(s). Gossip
+// scripts (C++ and SmartAI) give their quest credit from there.
+void BotLifeMgr::TalkTo(Player* bot, Creature* npc)
+{
+    bot->TalkedToCreature(npc->GetEntry(), npc->GetGUID());   // "talk to" objectives, as a gossip hello does
+    bot->PlayerTalkClass->ClearMenus();
+    if (!sScriptMgr->OnGossipHello(bot, npc) && !npc->AI()->OnGossipHello(bot))
+    {
+        bot->PrepareGossipMenu(npc, npc->GetGossipMenuId(), true);
+        bot->SendPreparedGossip(npc);
+    }
+    for (uint8 step = 0; step < 4; ++step)
+    {
+        GossipMenu const& menu = bot->PlayerTalkClass->GetGossipMenu();
+        uint32 const menuId = menu.GetMenuId();
+        int32 pick = -1;
+        // the chat bubble options: a database menu marks them GOSSIP_OPTION_GOSSIP, a script gives them an action id
+        // (one of them at random, also one with a small fee - the clues of a quest can be
+        // spread over the options)
+        std::vector<int32> options;
+        for (auto const& item : menu.GetMenuItems())
+            if (item.second.MenuItemIcon == 0 && !item.second.IsCoded
+                && (!item.second.BoxMoney || (item.second.BoxMoney <= 100 && bot->HasEnoughMoney(uint64(item.second.BoxMoney))))
+                && (item.second.OptionType == GOSSIP_OPTION_GOSSIP || item.second.OptionType >= 1000))
+                options.push_back(int32(item.first));
+        if (!options.empty())
+            pick = options[urand(0, uint32(options.size()) - 1)];
+        if (pick < 0)
+            break;
+        uint32 const sender = bot->PlayerTalkClass->GetGossipOptionSender(pick);
+        uint32 const action = bot->PlayerTalkClass->GetGossipOptionAction(pick);
+        if (!sScriptMgr->OnGossipSelect(bot, npc, sender, action) && !npc->AI()->OnGossipSelect(bot, menuId, pick))
+            bot->OnGossipSelect(npc, pick, menuId);
+        if (!bot->IsInWorld() || bot->IsBeingTeleported() || !npc->IsInWorld())
+            return;
+    }
+    bot->PlayerTalkClass->ClearMenus();
+}
+
+// where the item of the quest is used for this result (an objective item, or 0 = the quest
+// itself); true when one of the ways needs no place at all
+bool BotLifeMgr::AddQuestUseSpots(Quest const* quest, uint32 makes, std::vector<uint32>& creatures, std::vector<uint32>& objects, Player* bot) const
+{
+    auto qu = _questUse.find(quest->GetQuestId());
+    if (qu == _questUse.end())
+        return false;
+    bool anywhere = false;
+    for (BotLifeQuestUse const& use : qu->second)
+    {
+        if (use.makes != makes || use.credit)
+            continue;
+        // a tool the bot does not carry yet: where it lies, drops or is sold
+        if (use.tool && bot && !bot->HasItemCount(use.item, 1))
+        {
+            auto gs = _itemGoSources.find(use.item);
+            if (gs != _itemGoSources.end())
+                objects.insert(objects.end(), gs->second.begin(), gs->second.end());
+            auto cs = _itemCreatureSources.find(use.item);
+            if (cs != _itemCreatureSources.end())
+                creatures.insert(creatures.end(), cs->second.begin(), cs->second.end());
+            AddItemVendors(bot, use.item, creatures);
+            continue;
+        }
+        creatures.insert(creatures.end(), use.creatures.begin(), use.creatures.end());
+        objects.insert(objects.end(), use.objects.begin(), use.objects.end());
+        if (use.creatures.empty() && use.objects.empty())
+            anywhere = true;
+    }
+    return anywhere;
+}
+
+// the NPCs and objects whose event completes a quest without objectives (spawned ones)
+void BotLifeMgr::QuestEventSpots(uint32 questId, std::vector<uint32>& creatures, std::vector<uint32>& objects) const
+{
+    auto qe = _questEventSources.find(questId);
+    if (qe != _questEventSources.end())
+        for (BotLifeCreditSource const& src : qe->second)
+            if (_creatureSpawns.count(src.creature))
+                creatures.push_back(src.creature);
+    auto qo = _questEventObjects.find(questId);
+    if (qo != _questEventObjects.end())
+        for (uint32 go : qo->second)
+            if (_goSpawns.count(go))
+                objects.push_back(go);
+}
+
+// A spell the bot can cast for a quest: one it knows, or one on the action bar of an aura that overrides the bar (the
+// buttons of a quest outfit). The core hands those out as temporary spells while the aura is worn; the aura itself is
+// checked as well so the answer does not depend on the order in which the two are applied.
+bool BotLifeMgr::KnowsQuestSpell(Player* bot, uint32 spell) const
+{
+    if (bot->HasSpell(spell))
+        return true;
+    for (AuraEffect const* effect : bot->GetAuraEffectsByType(SPELL_AURA_OVERRIDE_SPELLS))
+        if (OverrideSpellDataEntry const* data = sOverrideSpellDataStore.LookupEntry(uint32(effect->GetMiscValue())))
+            for (uint8 i = 0; i < MAX_OVERRIDE_SPELL; ++i)
+                if (data->spellId[i] == spell)
+                    return true;
+    return false;
+}
+
+// the creatures that drop the tool for a credit - none while the bot has the spell itself or
+// a tool for it in its bags
+void BotLifeMgr::AddToolDropSpots(Player* bot, uint32 credit, std::vector<uint32>& creatures) const
+{
+    auto cs = _creditSources.find(credit);
+    if (cs == _creditSources.end())
+        return;
+    std::vector<uint32> drops;
+    for (BotLifeCreditSource const& src : cs->second)
+    {
+        if (!src.spell || src.fight)
+            continue;
+        if (KnowsQuestSpell(bot, src.spell))
+            return;
+        auto tools = _spellTools.find(src.spell);
+        if (tools == _spellTools.end())
+            continue;
+        for (uint32 tool : tools->second)
+        {
+            if (bot->HasItemCount(tool, 1))
+                return;
+            auto it = _itemCreatureSources.find(tool);
+            if (it != _itemCreatureSources.end())
+                drops.insert(drops.end(), it->second.begin(), it->second.end());
+        }
+    }
+    creatures.insert(creatures.end(), drops.begin(), drops.end());
+}
+
+// the chests of the items this bot can use whose equip spell gives the credit - none while it
+// carries such an item already
+void BotLifeMgr::AddEquipChests(Player* bot, uint32 credit, std::vector<uint32>& objects) const
+{
+    auto ec = _equipCredits.find(credit);
+    if (ec == _equipCredits.end())
+        return;
+    for (uint32 item : ec->second)
+        if (bot->GetItemCount(item, true))
+            return;
+    for (uint32 item : ec->second)
+    {
+        ItemTemplate const* proto = sObjectMgr->GetItemTemplate(item);
+        if (!proto || bot->CanUseItem(proto) != EQUIP_ERR_OK)
+            continue;
+        auto ch = _equipItemChests.find(item);
+        if (ch != _equipItemChests.end())
+            objects.insert(objects.end(), ch->second.begin(), ch->second.end());
+    }
+}
+
+// an item in the bags whose equip spell gives an open credit of the quest: put it on
+bool BotLifeMgr::EquipQuestItem(Player* bot, BotLifeInfo& t, uint32 now)
+{
+    if (_equipCredits.empty() || bot->IsInCombat())
+        return false;
+    Quest const* quest = sObjectMgr->GetQuestTemplate(t.questId);
+    if (!quest)
+        return false;
+    for (QuestObjective const& obj : quest->GetObjectives())
+    {
+        if (obj.Type != QUEST_OBJECTIVE_MONSTER || bot->IsQuestObjectiveComplete(quest, obj))
+            continue;
+        auto ec = _equipCredits.find(obj.ObjectID);
+        if (ec == _equipCredits.end())
+            continue;
+        for (uint32 entry : ec->second)
+        {
+            Item* item = nullptr;
+            for (uint8 slot = INVENTORY_SLOT_ITEM_START; slot < INVENTORY_SLOT_ITEM_END && !item; ++slot)
+                if (Item* i = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
+                    if (i->GetEntry() == entry)
+                        item = i;
+            for (uint8 bag = INVENTORY_SLOT_BAG_START; bag < INVENTORY_SLOT_BAG_END && !item; ++bag)
+                if (Bag* container = bot->GetBagByPos(bag))
+                    for (uint32 slot = 0; slot < container->GetBagSize() && !item; ++slot)
+                        if (Item* i = container->GetItemByPos(uint8(slot)))
+                            if (i->GetEntry() == entry)
+                                item = i;
+            if (!item)
+                continue;
+            uint16 dest;
+            if (bot->CanEquipItem(NULL_SLOT, dest, item, true) != EQUIP_ERR_OK)
+                continue;
+            bot->SwapItem(item->GetPos(), dest);
+            Count(BLC_QUEST_ENGAGE);
+            if (_debug)
+                BL_LOG_INFO("playerbots", "BotLife {}: equips {} for quest {}", bot->GetName(), entry, quest->GetQuestId());
+            t.interactUntil = now + 1500;
+            return true;
+        }
+    }
+    return false;
+}
+
+// where the item that summons the helper of a credit is used; true when anywhere will do
+// A credit the bot gets by walking up to a creature (its script gives it on line of sight): is such a creature spawned?
+bool BotLifeMgr::ApproachCreditSpawned(uint32 credit) const
+{
+    auto ac = _approachCredits.find(credit);
+    if (ac == _approachCredits.end())
+        return false;
+    for (uint32 entry : ac->second)
+        if (_creatureSpawns.count(entry))
+            return true;
+    return false;
+}
+
+bool BotLifeMgr::AddQuestHelperSpots(Quest const* quest, uint32 credit, std::vector<uint32>& creatures, std::vector<uint32>& objects) const
+{
+    auto qu = _questUse.find(quest->GetQuestId());
+    if (qu == _questUse.end())
+        return false;
+    bool anywhere = false;
+    for (BotLifeQuestUse const& use : qu->second)
+    {
+        if (!use.credit || use.credit != credit)
+            continue;
+        creatures.insert(creatures.end(), use.creatures.begin(), use.creatures.end());
+        objects.insert(objects.end(), use.objects.begin(), use.objects.end());
+        if (use.creatures.empty() && use.objects.empty())
+            anywhere = true;
+    }
+    return anywhere;
+}
+
+bool BotLifeMgr::HasQuestHelper(Quest const* quest, uint32 credit) const
+{
+    auto qu = _questUse.find(quest->GetQuestId());
+    if (qu != _questUse.end())
+        for (BotLifeQuestUse const& use : qu->second)
+            if ((use.credit && use.credit == credit) || (use.hitCredit && use.hitCredit == credit))
+                return true;
+    return false;
+}
+
+// the item of the quest has to be used - at a spell focus object (a phial at the moonwell),
+// on a creature, or simply here - to make an objective item or to complete the quest
+// the start item that calls up a companion (the Gilnean Mastiff): used wherever the bot stands,
+// as soon as the quest is worked on and no living companion of the bot is near
+bool BotLifeMgr::UseCompanionItem(Player* bot, BotLifeInfo& t, uint32 now)
+{
+    auto qu = _questUse.find(t.questId);
+    if (qu == _questUse.end() || now < t.interactUntil || now < t.nextUseSearch)
+        return false;
+    if (bot->GetQuestStatus(t.questId) != QUEST_STATUS_INCOMPLETE)
+        return false;
+    for (BotLifeQuestUse const& use : qu->second)
+    {
+        if (!use.companion)
+            continue;
+        std::list<Creature*> list;
+        bot->GetCreatureListWithEntryInGrid(list, use.companion, 60.0f);
+        bool here = false;
+        for (Creature* c : list)
+            if (c->IsAlive() && c->GetOwnerGUID() == bot->GetGUID())
+                here = true;
+        if (here)
+            continue;
+        Item* item = bot->GetItemByEntry(use.item);
+        SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(use.spell);
+        if (!item || !spellInfo)
+            continue;
+        bot->UnsummonPetTemporaryIfAny();
+        bot->StopMoving();
+        SpellCastTargets targets;
+        bot->CastItemUseSpell(item, targets, 0, 0);
+        uint32 const busy = spellInfo->CalcCastTime() + 1500;
+        t.interactUntil = now + busy;
+        t.nextUseSearch = now + busy + 3000;
+        BL_LOG_INFO("playerbots", "BotLife: {} calls up its companion {} with item {} for quest {}", bot->GetName(), use.companion, use.item, t.questId);
+        Count(BLC_QUEST_ENGAGE);
+        return true;
+    }
+    return false;
+}
+
+// The spell focus objects around the bot that the spell of a quest item can use; empty when the spell needs none
+std::vector<GameObject*> BotLifeMgr::SpellFocusObjectsNear(Player* bot, SpellInfo const* spellInfo) const
+{
+    std::vector<GameObject*> found;
+    auto fo = spellInfo && spellInfo->RequiresSpellFocus ? _focusObjects.find(spellInfo->RequiresSpellFocus) : _focusObjects.end();
+    if (fo == _focusObjects.end())
+        return found;
+    for (uint32 entry : fo->second)
+    {
+        std::list<GameObject*> list;
+        bot->GetGameObjectListWithEntryInGrid(list, entry, 100.0f);
+        for (GameObject* go : list)
+            if (go->GetGoType() == GAMEOBJECT_TYPE_SPELL_FOCUS && go->InSamePhase(bot))
+                found.push_back(go);
+    }
+    return found;
+}
+
+// The focus object nearest to a target from which the spell reaches that target (or nullptr)
+GameObject* BotLifeMgr::SpellFocusFor(std::vector<GameObject*> const& focuses, WorldObject const* target, float range)
+{
+    GameObject* nearest = nullptr;
+    float best = 0.0f;
+    for (GameObject* go : focuses)
+    {
+        float const d = go->GetExactDist(target);
+        if (d <= std::max(range, SpellFocusRadius(go)) && (!nearest || d < best))
+        {
+            nearest = go;
+            best = d;
+        }
+    }
+    return nearest;
+}
+
+// How far from a focus object the bot may stand (a little inside the distance the spell checks)
+float BotLifeMgr::SpellFocusRadius(GameObject const* go)
+{
+    float const radius = float(go->GetGOInfo()->spellFocus.dist);
+    return std::max(radius - 1.0f, radius * 0.5f);
+}
+
+bool BotLifeMgr::UseQuestItem(Player* bot, BotLifeInfo& t, uint32 now)
+{
+    auto qu = _questUse.find(t.questId);
+    if (qu == _questUse.end())
+        return false;
+    if (now < t.interactUntil)
+        return true;   // casting
+    if (bot->IsInCombat() || now < t.nextUseSearch)
+        return false;
+    Quest const* quest = sObjectMgr->GetQuestTemplate(t.questId);
+    if (!quest || bot->GetQuestStatus(t.questId) != QUEST_STATUS_INCOMPLETE)
+        return false;
+
+    for (BotLifeQuestUse const& use : qu->second)
+    {
+        if (use.makes)
+        {
+            bool open = false;
+            for (QuestObjective const& obj : quest->GetObjectives())
+                if (obj.Type == QUEST_OBJECTIVE_ITEM && uint32(obj.ObjectID) == use.makes && !bot->IsQuestObjectiveComplete(quest, obj))
+                    open = true;
+            if (!open)
+                continue;
+        }
+        // a helper - only while its objective is open and none stands here yet
+        if (use.credit)
+        {
+            bool open = false;
+            for (QuestObjective const& obj : quest->GetObjectives())
+                if (obj.Type == QUEST_OBJECTIVE_MONSTER && uint32(obj.ObjectID) == use.credit && !bot->IsQuestObjectiveComplete(quest, obj))
+                    open = true;
+            if (!open || bot->FindNearestCreature(use.credit, 25.0f, true))
+                continue;
+        }
+        // only while the objective the hit creature credits is open
+        if (use.hitCredit)
+        {
+            bool open = false;
+            for (QuestObjective const& obj : quest->GetObjectives())
+                if (obj.Type == QUEST_OBJECTIVE_MONSTER && uint32(obj.ObjectID) == use.hitCredit && !bot->IsQuestObjectiveComplete(quest, obj))
+                    open = true;
+            if (!open)
+                continue;
+        }
+        // the creature it calls up is still here: fight that one first
+        if (use.summoned && bot->FindNearestCreature(use.summoned, 40.0f, true))
+            continue;
+        // our companion still stands here: nothing to do
+        if (use.companion)
+        {
+            bool here = false;
+            std::list<Creature*> list;
+            bot->GetCreatureListWithEntryInGrid(list, use.companion, 60.0f);
+            for (Creature* c : list)
+                if (c->IsAlive() && c->GetOwnerGUID() == bot->GetGUID())
+                    here = true;
+            if (here)
+                continue;
+            bot->UnsummonPetTemporaryIfAny();   // a pet in the way blocked the mastiff
+        }
+        Item* item = bot->GetItemByEntry(use.item);
+        SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(use.spell);
+        if (!item || !spellInfo)
+            continue;
+
+        WorldObject* spot = nullptr;
+        Creature* target = nullptr;
+        float best = 0.0f;
+        float focusRadius = 0.0f;   // of the focus object the bot goes to
+        for (uint32 entry : use.objects)
+        {
+            std::list<GameObject*> list;
+            bot->GetGameObjectListWithEntryInGrid(list, entry, 60.0f);
+            for (GameObject* go : list)
+            {
+                // a focus object that is not spawned by default still counts for the spell, for players as well
+                if (!go->isSpawned() && go->GetGoType() != GAMEOBJECT_TYPE_SPELL_FOCUS)
+                    continue;
+                float const d = bot->GetExactDist(go);
+                if (!spot || d < best)
+                {
+                    spot = go;
+                    best = d;
+                    focusRadius = go->GetGoType() == GAMEOBJECT_TYPE_SPELL_FOCUS ? float(go->GetGOInfo()->spellFocus.dist) : 0.0f;
+                }
+            }
+        }
+        // a spell for a creature that also needs a focus object: only a creature near one will do
+        std::vector<GameObject*> const focuses = use.objects.empty() && !use.creatures.empty() ? SpellFocusObjectsNear(bot, spellInfo)
+            : std::vector<GameObject*>();
+        bool const needsFocus = use.objects.empty() && !use.creatures.empty() && _focusObjects.count(spellInfo->RequiresSpellFocus);
+        auto reach = [&](Creature* c) { return std::min(std::max(spellInfo->GetMaxRange(!bot->IsHostileTo(c)) - 2.0f, 3.0f), 20.0f); };
+        if (use.objects.empty())
+            for (uint32 entry : use.creatures)
+            {
+                std::list<Creature*> list;
+                bot->GetCreatureListWithEntryInGrid(list, entry, 60.0f);
+                for (Creature* c : list)
+                {
+                    if (c->IsAlive() == use.corpse)
+                        continue;   // (a corpse when the spell asks for one, a living creature otherwise)
+                    auto done = t.interacted.find(c->GetGUID());
+                    if (done != t.interacted.end() && now < done->second)
+                        continue;
+                    if (needsFocus && !SpellFocusFor(focuses, c, reach(c)))
+                        continue;
+                    float const d = bot->GetExactDist(c);
+                    if (!spot || d < best)
+                    {
+                        spot = c;
+                        target = c;
+                        best = d;
+                    }
+                }
+            }
+        if (!spot && (!use.objects.empty() || !use.creatures.empty()))
+            continue;   // none of it here
+
+        if (use.credit)
+            target = nullptr;   // (the helper is placed next to its feeders, not on them)
+        float range = use.credit ? 12.0f : target ? reach(target) : 3.0f;
+        if (focusRadius > 0.0f)
+            range = std::min(range, std::max(focusRadius - 2.0f, 2.0f));   // inside the radius the spell checks
+        // stand where both are within reach: at the focus object when the spell carries that far, else closer to the creature
+        GameObject* const focus = target && needsFocus ? SpellFocusFor(focuses, target, range) : nullptr;
+        bool const outsideFocus = focus && bot->GetExactDist(focus) > SpellFocusRadius(focus);
+        if (outsideFocus && focus->GetExactDist(target) <= range)
+            spot = focus;
+        if (spot && (best > range || outsideFocus))
+        {
+            if (!bot->isMoving() || now - t.lastMoveOrder > 3000)
+            {
+                bot->GetMotionMaster()->MovePoint(0, spot->GetPositionX(), spot->GetPositionY(), spot->GetPositionZ(), true);
+                t.lastMoveOrder = now;
+            }
+            return true;
+        }
+
+        bot->StopMoving();
+        if (spot)
+            bot->SetFacingToObject(spot);
+        SpellCastTargets targets;
+        if (target)
+        {
+            targets.SetUnitTarget(target);
+            bot->SetSelection(target->GetGUID());
+            if (t.interacted.size() > 32)
+                t.interacted.clear();
+            t.interacted[target->GetGUID()] = now + 60000;
+        }
+        bot->CastItemUseSpell(item, targets, 0, 0);
+        // a channelled item spell works per tick: stay for the channel
+        uint32 const channel = spellInfo->IsChanneled() && spellInfo->GetDuration() > 0 ? std::min<uint32>(uint32(spellInfo->GetDuration()), 13000) : 0;
+        uint32 const busy = spellInfo->CalcCastTime() + channel + 1500;
+        t.interactUntil = now + busy;
+        t.nextUseSearch = now + busy + 3000;
+        Count(BLC_QUEST_ENGAGE);
+        return true;
+    }
+    return false;
+}
+
+// the vendors that sell an item for money, as far as they are not hostile to this bot
+void BotLifeMgr::AddItemVendors(Player* bot, uint32 item, std::vector<uint32>& creatures) const
+{
+    auto vs = _itemVendorSources.find(item);
+    if (vs == _itemVendorSources.end())
+        return;
+    uint32 const own = bot->GetTeam() == HORDE ? 4 : 2;
+    for (uint32 entry : vs->second)
+    {
+        CreatureTemplate const* ct = sObjectMgr->GetCreatureTemplate(entry);
+        FactionTemplateEntry const* ft = ct ? sFactionTemplateStore.LookupEntry(ct->faction) : nullptr;
+        if (ft && !(ft->hostileMask & (own | FACTION_MASK_PLAYER)))
+            creatures.push_back(entry);
+    }
+}
+
+// objective items a vendor sells for money: walk up to the vendor and buy what is missing
+bool BotLifeMgr::BuyQuestItem(Player* bot, BotLifeInfo& t, uint32 now)
+{
+    if (bot->IsInCombat() || now < t.nextVendorSearch)
+        return false;
+    Quest const* quest = sObjectMgr->GetQuestTemplate(t.questId);
+    if (!quest)
+        return false;
+    for (QuestObjective const& obj : quest->GetObjectives())
+    {
+        if (obj.Type != QUEST_OBJECTIVE_ITEM || bot->IsQuestObjectiveComplete(quest, obj))
+            continue;
+        std::vector<uint32> vendors;
+        AddItemVendors(bot, obj.ObjectID, vendors);
+        ItemTemplate const* proto = vendors.empty() ? nullptr : sObjectMgr->GetItemTemplate(obj.ObjectID);
+        if (!proto)
+            continue;
+        uint32 const have = bot->GetItemCount(obj.ObjectID, false);
+        if (have >= uint32(obj.Amount))
+            continue;
+
+        Creature* vendor = nullptr;
+        float best = 0.0f;
+        for (uint32 entry : vendors)
+        {
+            std::list<Creature*> list;
+            bot->GetCreatureListWithEntryInGrid(list, entry, 60.0f);
+            for (Creature* c : list)
+            {
+                if (!c->IsAlive() || !c->IsVendor() || bot->IsHostileTo(c))
+                    continue;
+                float const d = bot->GetExactDist(c);
+                if (!vendor || d < best)
+                {
+                    vendor = c;
+                    best = d;
+                }
+            }
+        }
+        if (!vendor)
+            continue;
+        if (best > 4.0f)
+        {
+            if (!bot->isMoving() || now - t.lastMoveOrder > 3000)
+            {
+                bot->GetMotionMaster()->MovePoint(0, vendor->GetPositionX(), vendor->GetPositionY(), vendor->GetPositionZ(), true);
+                t.lastMoveOrder = now;
+            }
+            return true;
+        }
+
+        VendorItemData const* items = vendor->GetVendorItems();
+        int32 slot = -1;
+        for (uint32 i = 0; items && i < items->GetItemCount(); ++i)
+            if (VendorItem const* vi = items->GetItem(i))
+                if (vi->item == uint32(obj.ObjectID) && vi->Type == ITEM_VENDOR_TYPE_ITEM && !vi->ExtendedCost)
+                {
+                    slot = int32(i);
+                    break;
+                }
+        // a purchase is a stack of BuyCount: as many as the objective is short of
+        uint32 const perBuy = std::max<uint32>(proto->BuyCount, 1);
+        uint32 const stacks = std::min<uint32>((uint32(obj.Amount) - have + perBuy - 1) / perBuy, 20);
+        if (slot < 0 || !bot->HasEnoughMoney(uint64(proto->BuyPrice) * stacks))
+        {
+            t.nextVendorSearch = now + 60000;   // not on sale here, or no money for it yet
+            continue;
+        }
+        bot->StopMoving();
+        bot->SetFacingToObject(vendor);
+        bool const bought = bot->BuyItemFromVendorSlot(vendor->GetGUID(), uint32(slot), obj.ObjectID, uint8(stacks), NULL_BAG, NULL_SLOT);
+        t.nextVendorSearch = now + (bought ? 2000 : 30000);
+        if (bought)
+            Count(BLC_QUEST_ENGAGE);
+        return bought;
+    }
+    return false;
+}
+
+// objectives whose credit does not come from a kill: an NPC to talk to, or a creature that gives
+// the credit when the quest item (or a spell of the bot) is used on it.
+bool BotLifeMgr::InteractQuestCreature(PlayerbotAI* botAI, BotLifeInfo& t, uint32 now)
+{
+    Player* bot = botAI->GetBot();
+    if (now < t.interactUntil)
+        return true;   // talking, casting
+    if (bot->IsInCombat() || now < t.nextInteractSearch)
+        return false;
+    Quest const* quest = sObjectMgr->GetQuestTemplate(t.questId);
+    if (!quest)
+        return false;
+
+    // an item in the bags that casts this spell when used
+    auto itemWithSpell = [bot](uint32 spell) -> Item*
+    {
+        auto fits = [spell](Item* item) -> bool
+        {
+            if (!item)
+                return false;
+            ItemTemplate const* proto = item->GetTemplate();
+            for (uint8 i = 0; i < MAX_ITEM_PROTO_SPELLS; ++i)
+                if (proto->Spells[i].SpellId == int32(spell) && proto->Spells[i].SpellTrigger == ITEM_SPELLTRIGGER_ON_USE)
+                    return true;
+            return false;
+        };
+        for (uint8 slot = INVENTORY_SLOT_ITEM_START; slot < INVENTORY_SLOT_ITEM_END; ++slot)
+            if (Item* item = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
+                if (fits(item))
+                    return item;
+        for (uint8 bag = INVENTORY_SLOT_BAG_START; bag < INVENTORY_SLOT_BAG_END; ++bag)
+            if (Bag* b = bot->GetBagByPos(bag))
+                for (uint32 slot = 0; slot < b->GetBagSize(); ++slot)
+                    if (Item* item = b->GetItemByPos(uint8(slot)))
+                        if (fits(item))
+                            return item;
+        return nullptr;
+    };
+
+    // a quest without objectives that an event completes: its NPCs as one more objective
+    static QuestObjective const eventObjective{};
+    std::vector<QuestObjective const*> objectives;
+    for (QuestObjective const& obj : quest->GetObjectives())
+        objectives.push_back(&obj);
+    auto qe = quest->GetObjectives().empty() ? _questEventSources.find(quest->GetQuestId()) : _questEventSources.end();
+    if (qe != _questEventSources.end())
+        objectives.push_back(&eventObjective);
+    for (QuestObjective const* objective : objectives)
+    {
+        QuestObjective const& obj = *objective;
+        bool const event = objective == &eventObjective;
+        // an item a click on a creature hands out
+        auto ic = obj.Type == QUEST_OBJECTIVE_ITEM ? _itemClickSources.find(obj.ObjectID) : _itemClickSources.end();
+        auto italk = obj.Type == QUEST_OBJECTIVE_ITEM ? _itemTalkSources.find(obj.ObjectID) : _itemTalkSources.end();
+        if (!event && ((obj.Type != QUEST_OBJECTIVE_MONSTER && obj.Type != QUEST_OBJECTIVE_TALKTO && ic == _itemClickSources.end()
+            && italk == _itemTalkSources.end()) || bot->IsQuestObjectiveComplete(quest, obj)))   // ("talk to" as well)
+            continue;
+        std::vector<BotLifeCreditSource> sources;
+        if (event)
+            sources = qe->second;
+        else if (ic != _itemClickSources.end())
+            for (uint32 npc : ic->second)
+            {
+                BotLifeCreditSource src;
+                src.creature = npc;
+                src.click = true;
+                sources.push_back(src);
+            }
+        else if (obj.Type != QUEST_OBJECTIVE_ITEM)   // (an item id is no creature entry)
+        {
+            auto credit = _creditSources.find(obj.ObjectID);
+            if (credit != _creditSources.end())
+                sources = credit->second;
+            if (CreatureTemplate const* ct = sObjectMgr->GetCreatureTemplate(obj.ObjectID))
+                if (obj.Type == QUEST_OBJECTIVE_TALKTO || (ct->npcflag & UNIT_NPC_FLAG_SPELLCLICK)
+                    || ((ct->npcflag & UNIT_NPC_FLAG_GOSSIP) && _gossipTalk.count(obj.ObjectID)))   // (flavour gossip is fought)
+                    sources.push_back(BotLifeCreditSource{ obj.ObjectID, 0 });   // ("talk to" always)
+        }
+        if (italk != _itemTalkSources.end())   // an NPC that hands the item out
+            sources.insert(sources.end(), italk->second.begin(), italk->second.end());
+
+        for (BotLifeCreditSource const& src : sources)
+        {
+            if (src.fight)
+                continue;   // EngageQuestCreature
+            Item* item = nullptr;
+            SpellInfo const* spellInfo = src.spell ? sSpellMgr->GetSpellInfo(src.spell) : nullptr;
+            if (src.spell)
+            {
+                if (!spellInfo)
+                    continue;
+                if (!KnowsQuestSpell(bot, src.spell))
+                {
+                    item = itemWithSpell(src.spell);
+                    if (!item)
+                        continue;
+                }
+            }
+
+            // a spell that also needs a focus object: only a creature near one will do
+            bool const needsFocus = spellInfo && _focusObjects.count(spellInfo->RequiresSpellFocus);
+            std::vector<GameObject*> const focuses = needsFocus ? SpellFocusObjectsNear(bot, spellInfo) : std::vector<GameObject*>();
+            auto reach = [&](Creature* c)
+            {
+                if (!spellInfo || c->HasFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE))
+                    return 3.0f;
+                return std::min(std::max(spellInfo->GetMaxRange(!bot->IsHostileTo(c)) - 2.0f, 3.0f), 20.0f);
+            };
+
+            std::list<Creature*> list;
+            bot->GetCreatureListWithEntryInGrid(list, src.creature, 60.0f);
+            Creature* target = nullptr;
+            float best = 0.0f;
+            for (Creature* c : list)
+            {
+                // (a bunny that cannot be selected is fine for an item or a spell, not for a talk)
+                bool const visit = src.visit > 0.0f;   // (any NPC, a bunny too - the bot only stands near it)
+                if (!c->IsAlive() || (!visit && !src.spell && c->HasFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE)))
+                    continue;
+                if (!visit && src.spell && !item && bot->IsValidAttackTarget(c))
+                    continue;   // something to fight with that spell: EngageQuestCreature
+                // (a neutral NPC with gossip is talked to, even when it can be attacked)
+                if (!visit && !src.spell && !src.click && bot->IsValidAttackTarget(c) && (c->IsHostileTo(bot) || !c->HasFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_GOSSIP)))
+                    continue;
+                if (src.click && !c->HasFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_SPELLCLICK))
+                    continue;   // (clicked already, by somebody)
+                auto done = t.interacted.find(c->GetGUID());
+                if (done != t.interacted.end() && now < done->second)
+                    continue;
+                if (needsFocus && !SpellFocusFor(focuses, c, reach(c)))
+                    continue;
+                float const d = bot->GetExactDist(c);
+                if (!target || d < best)
+                {
+                    target = c;
+                    best = d;
+                }
+            }
+            if (!target)
+                continue;
+
+            bool const bunny = target->HasFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE);
+            float range = reach(target);
+            if (src.visit > 0.0f)
+                range = std::max(2.0f, std::min(src.visit - 3.0f, 15.0f));
+            GameObject* const focus = needsFocus ? SpellFocusFor(focuses, target, range) : nullptr;
+            bool const outsideFocus = focus && bot->GetExactDist(focus) > SpellFocusRadius(focus);
+            if (best > range || outsideFocus)
+            {
+                if (!bot->isMoving() || now - t.lastMoveOrder > 3000)
+                {
+                    WorldObject const* goal = target;
+                    if (outsideFocus && focus->GetExactDist(target) <= range)
+                        goal = focus;
+                    bot->GetMotionMaster()->MovePoint(0, goal->GetPositionX(), goal->GetPositionY(), goal->GetPositionZ(), true);
+                    t.lastMoveOrder = now;
+                }
+                return true;
+            }
+
+            bot->StopMoving();
+            bot->SetFacingToObject(target);
+            // an escort - stay with it; when it is attacked the fight goes first
+            if (src.visit > 0.0f && src.follow)
+            {
+                if (target->IsInCombat())
+                    return false;   // EngageQuestCreature: what attacks it
+                // The escort is over and will not credit this bot: the giver of the quest stands still and offers it
+                // again while the quest is still incomplete. It has to hold for a while, as some scripts keep the flag
+                // and set off (or pause) only after a delay. Abandoned without skipQuests, so it can be taken again.
+                if (target->HasFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_QUESTGIVER) && !target->isMoving()
+                    && target->hasQuest(t.questId) && bot->GetQuestStatus(t.questId) == QUEST_STATUS_INCOMPLETE)
+                {
+                    if (!t.escortStillSince || now - t.escortStillSeen > 10000)
+                        t.escortStillSince = now;
+                    t.escortStillSeen = now;
+                    if (now - t.escortStillSince >= 60000)
+                    {
+                        t.escortStillSince = 0;
+                        AbandonQuest(bot, t, t.questId, "escort gone", false);
+                        SetState(bot, t, BotLifeState::IDLE, now, 0);
+                        return true;
+                    }
+                }
+                else
+                    t.escortStillSince = 0;
+                t.interactUntil = now + 1500;
+                Count(BLC_QUEST_ENGAGE);
+                return true;
+            }
+            // near enough - the NPC's timer gives the credit; wait a moment, nothing else
+            if (src.visit > 0.0f)
+            {
+                if (t.interacted.size() > 32)
+                    t.interacted.clear();
+                t.interacted[target->GetGUID()] = now + 20000;
+                t.interactUntil = now + 4000;
+                Count(BLC_QUEST_ENGAGE);
+                return true;
+            }
+            if (!bunny)
+                bot->SetSelection(target->GetGUID());
+            if (t.interacted.size() > 32)
+                t.interacted.clear();
+            t.interacted[target->GetGUID()] = now + 60000;
+            uint32 busy = 2500;
+            if (!src.spell)
+            {
+                // a spell click NPC (a corpse to pick up, something to mount) is clicked, the rest is talked to
+                if (src.emote)   // the text emote its script waits for
+                {
+                    if (CreatureAI* ai = target->AI())
+                        ai->ReceiveEmote(bot, src.emote);
+                    if (IsWalker(bot))
+                        BL_LOG_INFO("playerbots", "WALK {}: text emote {} at {} ({})", bot->GetName(), src.emote, target->GetName(), target->GetEntry());
+                }
+                else if (target->HasFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_SPELLCLICK))
+                {
+                    bot->TalkedToCreature(target->GetEntry(), target->GetGUID());
+                    target->HandleSpellClick(bot);
+                }
+                else
+                    TalkTo(bot, target);
+            }
+            else
+            {
+                if (item)
+                {
+                    // a bunny cannot be the target: the spell of the item picks it up itself (nearby entry, area)
+                    SpellCastTargets targets;
+                    if (!bunny)
+                        targets.SetUnitTarget(target);
+                    bot->CastItemUseSpell(item, targets, 0, 0);
+                }
+                else
+                    bot->CastSpell(bunny ? static_cast<Unit*>(bot) : static_cast<Unit*>(target), src.spell, false);
+                busy = spellInfo->CalcCastTime() + std::min<uint32>(uint32(std::max(spellInfo->GetDuration(), 0)), 10000) * (spellInfo->IsChanneled() ? 1 : 0) + 1500;
+            }
+            Count(BLC_QUEST_ENGAGE);
+            t.interactUntil = now + busy;
+            return true;
+        }
+    }
+    t.nextInteractSearch = now + 3000;
+    return false;
+}
+
+bool BotLifeMgr::TurnIn(Player* bot, WorldObject* giver, uint32 questId)
+{
+    Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
+    if (!quest || (bot->GetQuestStatus(questId) != QUEST_STATUS_COMPLETE && quest->GetQuestType() != 0))
+        return false;
+    // (an NPC or a quest object)
+    Creature* npc = giver->ToCreature();
+    if (npc ? !sObjectMgr->GetCreatureQuestInvolvedRelations(npc->GetEntry()).HasQuest(questId)
+            : !(giver->ToGameObject() && sObjectMgr->GetGOQuestInvolvedRelations(giver->GetEntry()).HasQuest(questId)))
+        return false;
+
+    uint32 reward = 0;
+    if (quest->GetRewChoiceItemsCount())
+    {
+        uint32 bestValue = 0;
+        for (uint32 i = 0; i < QUEST_REWARD_CHOICES_COUNT; ++i)
+        {
+            uint32 itemId = quest->RewardChoiceItemId[i];
+            if (!itemId)
+                continue;
+            ItemTemplate const* proto = sObjectMgr->GetItemTemplate(itemId);
+            if (!proto)
+                continue;
+            uint32 value = proto->SellPrice + 1;
+            if (bot->CanUseItem(proto) == EQUIP_ERR_OK)
+            {
+                value += 1000000;
+                if (sRandomItemMgr->IsEquipCandidate(bot, proto))   // right armor type and primary stat first
+                    value += 2000000 + proto->ItemLevel * 1000;
+            }
+            if (!reward || value > bestValue)
+            {
+                reward = itemId;
+                bestValue = value;
+            }
+        }
+    }
+
+    if (!bot->CanRewardQuest(quest, reward, false))
+    {
+        // usually full bags: make room for the rewards and try again
+        ManageBags(bot, 8);
+        if (!bot->CanRewardQuest(quest, reward, false))
+        {
+            if (_debug)
+                BL_LOG_INFO("playerbots", "BotLife {}: cannot reward quest {} (reward {})", bot->GetName(), questId, reward);
+            return false;
+        }
+        Count(BLC_TURNIN_BAGS);
+    }
+
+    bot->RewardQuest(quest, reward, giver, false);
+    ++Info(bot).questsRewarded;
+    Count(BLC_QUEST_TURNIN);
+    RecordQuest(questId, true);
+    if (IsWalker(bot))
+        BL_LOG_INFO("playerbots", "WALK {} lvl {}: turned in {} \"{}\"", bot->GetName(), uint32(bot->GetLevel()), questId, quest->GetLogTitle());
+    if (quest->IsDaily())
+        Count(BLC_DAILY_TURNIN);
+    if (PlayerbotAI* botAI = GET_PLAYERBOT_AI(bot))
+    {
+        sBotLife->Info(botAI->GetBot()).questStarted.erase(questId);
+        if (npc && sBotLife->Info(botAI->GetBot()).party && bot->GetGroup() && bot->GetGroup()->GetLeaderGUID() == bot->GetGUID())
+            PartyTurnIn(bot, npc, questId);
+    }
+    if (_debug)
+        BL_LOG_INFO("playerbots", "BotLife {}: turned in quest {}", bot->GetName(), questId);
+    return true;
+}
+
+// a quest a bot cannot do (a scripted event, a vehicle, a credit that only a script gives) keeps the
+// rest of its chain closed for that bot. It then counts as done - nothing is given for it - so that the quests behind
+// it get played. Plain quests only: no dungeon or raid quests, nothing repeatable.
+bool BotLifeMgr::CanSkipQuest(Player* bot, Quest const* quest) const
+{
+    if (IsWalker(bot))
+        return false;   // a walker meets the quest as a player does - the chain stops here
+    if (!_skipQuests || quest->GetQuestType() != 2 || quest->IsRepeatable() || quest->IsDaily() || quest->IsWeekly() || quest->IsSeasonal())
+        return false;
+    if (quest->GetQuestInfoID() != 0 && quest->GetQuestInfoID() != 1 && quest->GetQuestInfoID() != 21)   // plain, group, class
+        return false;
+    if (bot->IsQuestRewarded(quest->GetQuestId()))
+        return false;
+    return bot->GetQuestStatus(quest->GetQuestId()) != QUEST_STATUS_NONE || bot->CanTakeQuest(quest, false);
+}
+
+bool BotLifeMgr::SkipQuest(Player* /*bot*/, Quest const* /*quest*/)
+{
+    // The core cannot mark a quest rewarded without rewarding it: nothing is skipped, the caller abandons the quest instead.
+    return false;
+}
+
+// the quest belongs to another continent (the bot was moved, or logged in on a trip): its enders are all elsewhere
+bool BotLifeMgr::QuestElsewhere(Player* bot, uint32 questId) const
+{
+    bool elsewhere = false;
+    for (auto const& rel : sObjectMgr->GetGOQuestInvolvedRelationReverseBounds(questId))
+    {
+        auto it = _goSpawns.find(rel.second);
+        if (it == _goSpawns.end())
+            continue;
+        for (BotLifeSpawn const& s : it->second)
+        {
+            if (s.map == bot->GetMapId())
+                return false;
+            elsewhere = true;
+        }
+    }
+    for (auto const& rel : sObjectMgr->GetCreatureQuestInvolvedRelationReverseBounds(questId))
+    {
+        auto it = _creatureSpawns.find(rel.second);
+        if (it == _creatureSpawns.end())
+            continue;
+        for (BotLifeSpawn const& s : it->second)
+        {
+            if (s.map == bot->GetMapId())
+                return false;
+            elsewhere = true;
+        }
+    }
+    return elsewhere;
+}
+
+void BotLifeMgr::AbandonQuest(Player* bot, BotLifeInfo& t, uint32 questId, char const* reason, bool record)
+{
+    if (IsWalker(bot))
+    {
+        BL_LOG_INFO("playerbots", "WALK {} lvl {}: FAILED {} - {} (at map {} {} {} {}) - kept in the log", bot->GetName(), uint32(bot->GetLevel()), questId,
+            reason, bot->GetMapId(), int32(bot->GetPositionX()), int32(bot->GetPositionY()), int32(bot->GetPositionZ()));
+        t.skipQuests.insert(questId);   // (walker: the quest stays, as for a player - an event may still complete it)
+        t.questStarted.erase(questId);
+        return;
+    }
+    // why, per quest - to tell a bot limitation from a quest that is broken on the server
+    if (_questLearning && questId)
+        PlayerbotsDatabase.Execute(BL_SQL("INSERT INTO botlife_quest_fail (quest, reason, n, sample, ts) VALUES ({}, '{}', 1, '{} lvl {} map {} {} {} {} phase {}', UNIX_TIMESTAMP()) "
+            "ON DUPLICATE KEY UPDATE n = n + 1, sample = VALUES(sample), ts = VALUES(ts)", questId, reason, bot->GetName(), uint32(bot->GetLevel()),
+            bot->GetMapId(), int32(bot->GetPositionX()), int32(bot->GetPositionY()), int32(bot->GetPositionZ()), bot->GetPhaseMask()));
+    t.questStarted.erase(questId);
+    uint16 slot = bot->FindQuestSlot(questId);
+    if (slot >= MAX_QUEST_LOG_SIZE)
+        return;
+    WorldPacket packet(CMSG_QUESTLOG_REMOVE_QUEST, 1);
+    packet << uint8(slot);
+    bot->GetSession()->HandleQuestLogRemoveQuest(packet);
+    // in the death knight starting chain (quest sort -372) a quest the bot gives up on counts as done
+    // (no reward): the chain goes on
+    if (Quest const* quest = sObjectMgr->GetQuestTemplate(questId))
+        if (quest->GetZoneOrSort() == -372 && DeathKnightChainOpen(bot))
+            SkipQuest(bot, quest);
+    if (record && !IsBadQuest(questId))
+        RecordQuest(questId, false);
+    if (_debug)
+        BL_LOG_INFO("playerbots", "BotLife {}: abandoned quest {} reason [{}] map {} race {} lvl {}", bot->GetName(), questId, reason, bot->GetMapId(), uint32(bot->GetRace()), uint32(bot->GetLevel()));
+}
+
+bool BotLifeMgr::IsAvoidedTarget(Player* bot, Unit* unit)
+{
+    if (!_enabled || !_loaded || !unit || unit->GetTypeId() != TYPEID_UNIT)
+        return false;
+    PlayerbotAI* botAI = GET_PLAYERBOT_AI(bot);
+    if (!botAI || sBotLife->Info(botAI->GetBot()).avoidCreature.empty())
+        return false;
+    auto it = sBotLife->Info(botAI->GetBot()).avoidCreature.find(unit->GetEntry());
+    if (it == sBotLife->Info(botAI->GetBot()).avoidCreature.end())
+        return false;
+    if (getMSTime() >= it->second)
+    {
+        sBotLife->Info(botAI->GetBot()).avoidCreature.erase(it);
+        return false;
+    }
+    return true;
+}
+
+bool BotLifeMgr::IsQuestTarget(Player* bot, Unit* unit)
+{
+    if (!_enabled || !_loaded || !unit)
+        return false;
+    Creature* creature = unit->ToCreature();
+    if (!creature)
+        return false;
+    PlayerbotAI* botAI = GET_PLAYERBOT_AI(bot);
+    if (!botAI || sBotLife->Info(botAI->GetBot()).state != BotLifeState::DO_QUEST || !sBotLife->Info(botAI->GetBot()).questId)
+        return false;
+    BotLifeQuestPlan const* plan = FindPlan(sBotLife->Info(botAI->GetBot()).questId);   // was an unlocked _plans.find
+    return plan && plan->targetCreatures.count(creature->GetEntry()) > 0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// loot, bags, rest
+
+void BotLifeNoteFinalBossKill(Creature* killed);   // BotLifeDungeon.cpp
+
+void BotLifeMgr::OnCreatureKill(Player* killer, Creature* killed)
+{
+    if (!_enabled || !_loaded || !killer || !killed)
+        return;
+
+    if (killed->GetMap()->IsDungeon())
+        BotLifeNoteFinalBossKill(killed);
+
+    // a dungeon finder group with a real player - the bot that leads the run counts kills / bosses
+    // whoever made the kill (also the player), and the bots of the group get the corpse for looting (the core's loot
+    // permissions decide: round robin / rolls of the player are respected by SendLoot)
+    if (Group* group = killer->GetGroup())
+        if (killer->GetMap()->IsDungeon() && !killer->GetMap()->IsRaid())
+            for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
+            {
+                Player* member = ref->GetSource();
+                PlayerbotAI* memberAI = member ? GET_PLAYERBOT_AI(member) : nullptr;
+                if (!memberAI || member->GetMap() != killer->GetMap())
+                    continue;
+                BotLifeInfo& mt = sBotLife->Info(memberAI->GetBot());
+                if (mt.lfgLeadInstance == killer->GetInstanceId())
+                {
+                    ++mt.dungeonKills;
+                    CreatureTemplate const* ct = killed->GetCreatureTemplate();
+                    if (ct && IsBossEntry(ct->Entry))
+                        mt.CountBossKill(ct->Entry, killed->GetSpawnId());
+                }
+                if (_loot && (mt.lfgMaster || mt.lfgLeadInstance == killer->GetInstanceId()) && member->IsWithinDistInMap(killed, 40.0f))
+                {
+                    if (mt.lootQueue.size() >= 6)
+                        mt.lootQueue.pop_front();
+                    mt.lootQueue.push_back(killed->GetGUID());
+                }
+            }
+
+    PlayerbotAI* botAI = GET_PLAYERBOT_AI(killer);
+    if (!botAI || botAI->IsRealPlayer() || botAI->HasRealPlayerMaster() || !sRandomPlayerbotMgr->IsRandomBot(killer))
+        return;
+
+    if (_debug && QuestBand(killer) && Info(killer).state == BotLifeState::DO_QUEST)
+        BL_LOG_INFO("playerbots", "BotLife {}: killed {} during quest {}", killer->GetName(), killed->GetEntry(), Info(killer).questId);
+    Count(BLC_KILL);
+    if (sBotLife->Info(botAI->GetBot()).party == BOTLIFE_PARTY_DUNGEON || sBotLife->Info(botAI->GetBot()).party == BOTLIFE_PARTY_RAID)
+    {
+        CreatureTemplate const* ct = killed->GetCreatureTemplate();
+        bool boss = ct && IsBossEntry(ct->Entry);
+        Count(BLC_DUNGEON_KILL);
+        if (boss)
+            Count(BLC_DUNGEON_BOSS);
+        if (Group* group = killer->GetGroup())
+            if (Player* leader = ObjectAccessor::GetPlayer(*killer, group->GetLeaderGUID()))
+                if (PlayerbotAI* leaderAI = GET_PLAYERBOT_AI(leader))
+                {
+                    ++sBotLife->Info(leaderAI->GetBot()).dungeonKills;
+                    if (boss)
+                        sBotLife->Info(leaderAI->GetBot()).CountBossKill(ct->Entry, killed->GetSpawnId());
+                }
+    }
+    if (_loot)
+    {
+        BotLifeInfo& t = sBotLife->Info(botAI->GetBot());
+        if (t.lootQueue.size() >= 6)
+            t.lootQueue.pop_front();
+        t.lootQueue.push_back(killed->GetGUID());
+        if (t.party && killer->GetGroup())
+            PartyShareKill(killer, killed);
+    }
+
+    // rare kills are worth mentioning
+    if (_chat && killer->GetGuildId())
+    {
+        uint32 rank = killed->GetCreatureTemplate()->rank;
+        char const* category = nullptr;
+        if (rank == CREATURE_ELITE_RARE)
+            category = "broadcast_killed_rare";
+        else if (rank == CREATURE_ELITE_RAREELITE)
+            category = "broadcast_killed_rareelite";
+        else if (rank == CREATURE_ELITE_WORLDBOSS)
+            category = "broadcast_killed_worldboss";
+        if (category && urand(0, 99) < 50 && CanBroadcast(getMSTime(), 45000))
+        {
+            std::string text = PickText(category, killer);
+            size_t pos = text.find("%victim_name");
+            if (pos != std::string::npos)
+                text.replace(pos, 12, killed->GetName());
+            if (!text.empty() && text.find('%') == std::string::npos)
+                Queue(urand(3000, 9000), killer, BOTLIFE_CHAT_GUILD, text);
+        }
+    }
+}
+
+void BotLifeMgr::OnKilledByCreature(Creature* killer, Player* killed)
+{
+    if (!_enabled || !_loaded || !killer || !killed || !killed->GetSession() || !killed->GetSession()->IsBot())
+        return;
+    Count(BLC_DEATH_BY_CREATURE);
+    CreatureTemplate const* ct = killer->GetCreatureTemplate();
+    if (killer->GetLevel() >= killed->GetLevel() + 3)
+        Count(BLC_DEATH_BY_HIGHER);
+    if (ct && ct->rank != CREATURE_ELITE_NORMAL)
+        Count(BLC_DEATH_BY_ELITE);
+    if (killer->IsGuard() || (ct && (ct->flags_extra & CREATURE_FLAG_EXTRA_CIVILIAN)))
+        Count(BLC_DEATH_BY_GUARD);
+    // learning: the same kind of creature twice in a short time is too much for this bot, for now
+    if (PlayerbotAI* botAI = GET_PLAYERBOT_AI(killed))
+    {
+        BotLifeInfo& t = sBotLife->Info(botAI->GetBot());
+        uint32 now = getMSTime();
+        // who kills the party in the dungeons under repair (BotLife.DungeonFocus)
+        if ((t.party == BOTLIFE_PARTY_DUNGEON || t.party == BOTLIFE_PARTY_RAID) && _dungeonFocusMaps.count(killed->GetMapId()))
+            BL_LOG_INFO("playerbots", "BotLife: {} (lvl {}, {}) died in map {} to {} ({}, lvl {}, {} max hp) at {:.0f} {:.0f} {:.0f}",
+                killed->GetName(), uint32(killed->GetLevel()),
+                PlayerBotSpec::IsTank(killed, true) ? "tank" : PlayerBotSpec::IsHeal(killed, true) ? "healer" : "dps", killed->GetMapId(),
+                killer->GetName(), killer->GetEntry(), uint32(killer->GetLevel()), killer->GetMaxHealth(),
+                killed->GetPositionX(), killed->GetPositionY(), killed->GetPositionZ());
+        // death streak (a paladin died 65 times to Blackrock Invaders in 30 min: aggressive mobs at the
+        // graveyard/corpse, avoiding the entry does not help): 4 deaths in 10 minutes and the bot moves on
+        t.recentDeaths.push_back(now);
+        while (!t.recentDeaths.empty() && now - t.recentDeaths.front() > 10 * MINUTE * IN_MILLISECONDS)
+            t.recentDeaths.pop_front();
+        if (t.recentDeaths.size() >= 4 && !killed->GetMap()->Instanceable())
+        {
+            t.relocateAfterDeaths = true;
+            t.recentDeaths.clear();
+            // the new spot must not be the one that kept killing the bot
+            t.dieLoopMap = killed->GetMapId();
+            t.dieLoopX = killed->GetPositionX();
+            t.dieLoopY = killed->GetPositionY();
+            t.dieLoopUntil = now + 30 * MINUTE * IN_MILLISECONDS;
+        }
+        // clear BEFORE taking the reference - clearing after it left d dangling and the
+        // d.first = 0 below wrote into freed memory (heap corruption)
+        if (t.deathsBy.size() >= 16 && !t.deathsBy.count(killer->GetEntry()))
+            t.deathsBy.clear();
+        auto& d = t.deathsBy[killer->GetEntry()];
+        d.first = (d.second && now - d.second < 20 * MINUTE * IN_MILLISECONDS) ? d.first + 1 : 1;
+        d.second = now;
+        // the corpse lies next to the killer: a solo bot does not come back there again
+        if (!killed->GetMap()->Instanceable() && !killed->GetGroup()
+            && (d.first >= 2 || t.recentDeaths.size() >= 3 || (t.relocateAfterDeaths && t.dieLoopUntil && now < t.dieLoopUntil)))
+            t.graveyardRevive = now + 4000;
+        if (d.first >= 2 && !killed->GetMap()->Instanceable())
+        {
+            t.avoidCreature[killer->GetEntry()] = now + 30 * MINUTE * IN_MILLISECONDS;
+            d.first = 0;
+            Count(BLC_AVOID_CREATURE);
+            // die loop: killed twice by the same creature entry (ten worgs at the
+            // graveyard path, the avoid entry alone does not keep a bot away from aggressive mobs): leave for another spot too
+            if (_dieLoop && !killed->GetGroup())
+            {
+                t.relocateAfterDeaths = true;
+                t.dieLoopMap = killed->GetMapId();
+                t.dieLoopX = killed->GetPositionX();
+                t.dieLoopY = killed->GetPositionY();
+                t.dieLoopUntil = now + 30 * MINUTE * IN_MILLISECONDS;
+                BL_LOG_INFO("playerbots", "BOTCOST dieloop: {} (lvl {}) killed twice by {} ({}) at map {} {:.0f} {:.0f} zone {}, leaves for another spot",
+                    killed->GetName(), uint32(killed->GetLevel()), killer->GetName(), killer->GetEntry(), killed->GetMapId(),
+                    killed->GetPositionX(), killed->GetPositionY(), killed->GetZoneId());
+            }
+            if (t.questId && t.state == BotLifeState::DO_QUEST)
+            {
+                BotLifeQuestPlan const* plan = FindPlan(t.questId);   // was an unlocked _plans.find
+                if (plan && plan->targetCreatures.count(killer->GetEntry()))
+                {
+                    t.skipQuests.insert(t.questId);
+                    AbandonQuest(killed, t, t.questId, "killed twice by the target");
+                    SetState(killed, t, BotLifeState::IDLE, now, 0);
+                }
+            }
+        }
+    }
+    if (_debug)
+        BL_LOG_INFO("playerbots", "BotLife {} (lvl {}, map {} zone {}) killed by {} ({}, lvl {}, rank {})", killed->GetName(),
+            uint32(killed->GetLevel()), killed->GetMapId(), killed->GetZoneId(), killer->GetName(), killer->GetEntry(),
+            uint32(killer->GetLevel()), ct ? ct->rank : 0);
+}
+
+void BotLifeMgr::OnKilledByPlayer(Player* killer, Player* killed)
+{
+    if (!_enabled || !_loaded || !killer || !killed || !killed->GetSession() || !killed->GetSession()->IsBot())
+        return;
+    Count(BLC_DEATH_BY_PLAYER);
+}
+
+bool PathThroughHarmfulLiquid(Player const* bot, PathGenerator const& path);   // BotLifeDungeon.cpp
+
+bool BotLifeMgr::DoLoot(Player* bot, BotLifeInfo& t, uint32 now, float maxDist, uint32 maxTime)
+{
+    while (t.lootTarget.IsEmpty() && !t.lootQueue.empty())
+    {
+        ObjectGuid guid = t.lootQueue.front();
+        t.lootQueue.pop_front();
+        Creature* c = ObjectAccessor::GetCreature(*bot, guid);
+        if (c && c->isDead() && c->HasFlag(OBJECT_FIELD_DYNAMIC_FLAGS, UNIT_DYNFLAG_LOOTABLE) && c->IsTappedBy(bot)
+            && bot->GetExactDist(c) < maxDist)
+        {
+            t.lootTarget = guid;
+            t.lootSince = now;
+        }
+    }
+    if (t.lootTarget.IsEmpty())
+        return false;
+
+    Creature* c = ObjectAccessor::GetCreature(*bot, t.lootTarget);
+    if (!c || !c->isDead() || !c->HasFlag(OBJECT_FIELD_DYNAMIC_FLAGS, UNIT_DYNFLAG_LOOTABLE) || now - t.lootSince > maxTime)
+    {
+        t.lootTarget.Clear();
+        return false;
+    }
+
+    if (bot->GetExactDist(c) > INTERACTION_DISTANCE - 1.5f)
+    {
+        // a corpse in lava or slime: the walk ends on the edge, and out of reach from there it is left alone
+        if (!bot->isMoving() && t.lastMoveOrder >= t.lootSince && bot->GetMap()->IsDungeon()
+            && (bot->GetMap()->GetLiquidStatus(c->GetPhaseMask(), c->GetPositionX(), c->GetPositionY(), c->GetPositionZ(),
+                MAP_LIQUID_TYPE_MAGMA | MAP_LIQUID_TYPE_SLIME, nullptr, c->GetCollisionHeight()) & MAP_LIQUID_STATUS_IN_CONTACT))
+        {
+            t.lootTarget.Clear();
+            return false;
+        }
+        if (!bot->isMoving() || now - t.lastMoveOrder > 2500)
+        {
+            // A corpse above lava (Slagmaw, Ragefire Chasm, lies 10 yards over the pool) is not in it. The first walk ends on the edge, the
+            // next one starts at the closest point already, and the path generator then adds the lake bed below the corpse as the end.
+            if (bot->GetMap()->IsDungeon())
+            {
+                PathGenerator path(bot);
+                path.CalculatePath(c->GetPositionX(), c->GetPositionY(), c->GetPositionZ(), false);
+                if (PathThroughHarmfulLiquid(bot, path))
+                {
+                    t.lootTarget.Clear();
+                    return false;
+                }
+            }
+            if (bot->IsSitState())
+                bot->SetStandState(UNIT_STAND_STATE_STAND);
+            bot->GetMotionMaster()->MovePoint(0, c->GetPositionX(), c->GetPositionY(), c->GetPositionZ(), true);
+            t.lastMoveOrder = now;
+        }
+        return true;
+    }
+
+    bot->StopMoving();
+    LootCorpse(bot, c);
+    t.lootTarget.Clear();
+    return true;
+}
+
+namespace
+{
+    // the corpses the area loot of a player takes along (LootHandler: AELootCreatureCheck)
+    struct BotAreaLootCheck
+    {
+        BotAreaLootCheck(Player* looter, ObjectGuid main) : _looter(looter), _main(main) { }
+        bool operator()(Creature* c) const
+        {
+            return !c->IsAlive() && c->GetGUID() != _main && c->HasFlag(OBJECT_FIELD_DYNAMIC_FLAGS, UNIT_DYNFLAG_LOOTABLE)
+                && _looter->IsWithinDist(c, 30.0f) && _looter->IsAllowedToLoot(c);
+        }
+        Player* _looter;
+        ObjectGuid _main;
+    };
+}
+
+void BotLifeMgr::LootCorpse(Player* bot, Creature* creature, bool area)
+{
+    ObjectGuid guid = creature->GetGUID();
+    bot->SendLoot(guid, LOOT_CORPSE);
+    if (bot->GetLootGUID() != guid)
+        return;
+
+    Count(BLC_LOOT_CORPSE);
+    Loot* loot = &creature->loot;
+    if (loot->gold)
+    {
+        WorldPacket packet(CMSG_LOOT_MONEY, 0);
+        bot->GetSession()->HandleLootMoneyOpcode(packet);
+    }
+
+    uint32 maxSlot = std::min<uint32>(uint32(loot->items.size() + loot->quest_items.size()), 16);
+    for (uint32 slot = 0; slot < maxSlot; ++slot)
+    {
+        LootItem* item = loot->LootItemInSlot(slot, bot);
+        if (!item || item->is_looted || !BotMayTakeLoot(bot, loot, item))
+            continue;
+        uint32 itemId = item->itemid;
+        uint32 before = bot->GetItemCount(itemId, false);
+        bot->StoreLootItem(uint8(slot), loot);
+        if (bot->GetItemCount(itemId, false) > before)
+        {
+            Count(BLC_LOOT_ITEM);
+            BroadcastLoot(bot, itemId);
+        }
+    }
+    if (_debug)
+        BL_LOG_INFO("playerbots", "BotLife {}: looted {}", bot->GetName(), creature->GetEntry());
+    bot->GetSession()->DoLootRelease(guid);
+
+    // area loot, as a player has it in MoP - the other corpses within 30 yd come along
+    if (!area)
+        return;
+    std::list<Creature*> corpses;
+    BotAreaLootCheck check(bot, guid);
+    Trinity::CreatureListSearcher<BotAreaLootCheck> searcher(bot, corpses, check);
+    bot->VisitNearbyGridObject(30.0f, searcher);
+    uint32 n = 0;
+    for (Creature* other : corpses)
+    {
+        if (++n > 15)
+            break;
+        LootCorpse(bot, other, false);
+    }
+}
+
+
+bool BotLifeMgr::StarterNever(Player* bot, Quest const* quest)
+{
+    // a quest an item starts that BotLife would never take: unsupported, a bad quest, or too low for the bot for good
+    // (a level that is too high or a full log only waits). Same filter as the NPC accept, minus what depends on the place.
+    if (!GetPlan(quest).supported || (IsBadQuest(quest->GetQuestId()) && !IsWalker(bot)))
+        return true;
+    int32 const level = bot->GetLevel();
+    int32 const questLevel = quest->GetQuestLevel() > 0 ? quest->GetQuestLevel() : level;
+    return level >= quest->GetMinLevel() && questLevel <= level + 2 && !QuestLevelOk(bot, quest);
+}
+
+bool BotLifeMgr::AcceptFromStarterItem(Player* bot, BotLifeInfo& t, uint32 now)
+{
+    // A player clicks the item: the bot does the same, the item is the quest giver. At most one per check.
+    if (!bot->IsInWorld() || !bot->IsAlive() || bot->IsInCombat() || ActiveQuestCount(bot) >= _maxQuests)
+        return false;
+    {
+        Item* starter = nullptr;
+        Quest const* starterQuest = nullptr;
+        auto tryStarter = [&](Item* item)
+        {
+            if (starter || !item)
+                return;
+            ItemTemplate const* proto = item->GetTemplate();
+            if (!proto || !proto->StartQuest)
+                return;
+            Quest const* quest = sObjectMgr->GetQuestTemplate(proto->StartQuest);
+            if (!quest || quest->GetQuestType() == 0 || t.skipQuests.count(quest->GetQuestId()) || bot->GetQuestStatus(quest->GetQuestId()) != QUEST_STATUS_NONE)
+                return;
+            if (!QuestLevelOk(bot, quest) || !WalkAllows(bot, quest) || StarterNever(bot, quest))
+                return;
+            if (!bot->CanTakeQuest(quest, false) || !bot->CanAddQuest(quest, false) || !QuestDoable(bot, quest))
+                return;
+            starter = item;
+            starterQuest = quest;
+        };
+        for (uint8 slot = INVENTORY_SLOT_ITEM_START; slot < INVENTORY_SLOT_ITEM_END; ++slot)
+            tryStarter(bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot));
+        for (uint8 bagSlot = INVENTORY_SLOT_BAG_START; bagSlot < INVENTORY_SLOT_BAG_END && !starter; ++bagSlot)
+            if (Bag* bag = bot->GetBagByPos(bagSlot))
+                for (uint32 slot = 0; slot < bag->GetBagSize(); ++slot)
+                    tryStarter(bag->GetItemByPos(uint8(slot)));
+        if (starter)
+        {
+            uint32 const questId = starterQuest->GetQuestId();
+            uint32 const entry = starter->GetEntry();
+            bot->AddQuestAndCheckCompletion(starterQuest, starter);   // (the item may be gone from here on)
+            if (bot->FindQuestSlot(questId) < MAX_QUEST_LOG_SIZE)
+            {
+                // as the accept handler does: the item is used up unless the quest needs it or it is its source item
+                bool destroyItem = true;
+                if (ItemTemplate const* proto = sObjectMgr->GetItemTemplate(entry))
+                    if (proto->MaxCount > 0)
+                    {
+                        if (starterQuest->GetSrcItemId() == entry)
+                            destroyItem = false;
+                        for (uint8 i = 0; i < QUEST_ITEM_DROP_COUNT && destroyItem; ++i)
+                            if (starterQuest->ItemDrop[i] == entry)
+                                destroyItem = false;
+                        for (auto const& objective : starterQuest->Objectives)
+                            if (destroyItem && objective.Type == QUEST_OBJECTIVE_ITEM && objective.ObjectID == int32(entry))
+                                destroyItem = false;
+                    }
+                if (destroyItem)
+                {
+                    if (starter->GetCount() > 1)
+                    {
+                        starter->SetCount(starter->GetCount() - 1);
+                        starter->SetState(ITEM_CHANGED, bot);
+                    }
+                    else
+                        bot->DestroyItem(starter->GetBagSlot(), starter->GetSlot(), true);
+                }
+                if (starterQuest->GetSrcSpell() > 0)
+                    bot->CastSpell(bot, starterQuest->GetSrcSpell(), true);
+                Count(BLC_QUEST_ACCEPT);
+                BL_LOG_INFO("playerbots", "BotLife {}: accepted quest {} from item {}", bot->GetName(), questId, entry);
+                t.questStarted[questId] = now;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+
+namespace
+{
+    // on top of the time limit of an errand: 2600 yards on foot do not fit in twelve minutes
+    uint32 WalkTime(Player* bot, BotLifeSpawn const& spawn)
+    {
+        return bot->GetMapId() == spawn.map ? uint32(bot->GetExactDist2d(spawn.x, spawn.y) * 200.0f) : 0;
+    }
+}
+
+// a quest state that ran out of time
+void BotLifeMgr::QuestTimeout(Player* bot, BotLifeInfo& t, uint32 now)
+{
+    switch (t.state)
+    {
+        case BotLifeState::DO_QUEST:
+        case BotLifeState::GO_TURNIN:
+            if (t.questId)
+            {
+                // a quest that cannot be finished or turned in only blocks a quest log slot
+                t.skipQuests.insert(t.questId);
+                Count(t.state == BotLifeState::DO_QUEST ? BLC_AB_TIMEOUT : BLC_TURNIN_TIMEOUT);
+                AbandonQuest(bot, t, t.questId, t.state == BotLifeState::DO_QUEST ? "objective timeout" : "turn-in timeout");
+            }
+            break;
+        case BotLifeState::GO_QUESTGIVER:
+            Count(BLC_GIVER_TIMEOUT);
+            if (t.npcEntry)
+                t.avoidNpc[t.npcEntry] = now + 30 * MINUTE * IN_MILLISECONDS;
+            break;
+            default:
+                break;
+    }
+}
+
+// the think step of a bot in a quest state
+void BotLifeMgr::QuestThink(PlayerbotAI* botAI, BotLifeInfo& t, uint32 now)
+{
+    Player* bot = botAI->GetBot();
+    // on foot to a flight master: the destination is his spot, not that of the quest. The arrival there counted as an arrival at
+    // the quest ender, who was not there of course, and the finished quest was abandoned.
+    if (t.taxiPhase == 1)
+        return;
+    switch (t.state)
+    {
+        case BotLifeState::GO_QUESTGIVER:
+        {
+            // a quest object
+            if (t.npcIsGo)
+            {
+                GameObject* nearGo = nullptr;
+                if (t.hasDest && bot->GetMapId() == t.destMap && bot->GetExactDist2d(t.destX, t.destY) < 30.0f)
+                    nearGo = bot->FindNearestGameObject(t.npcEntry, 30.0f);
+                if (nearGo || Arrived(bot, t))
+                {
+                    uint32 accepted = nearGo ? AcceptQuestsGo(bot, nearGo, t, now) : 0;
+                    if (!accepted)
+                    {
+                        Count(BLC_GIVER_NOACCEPT);
+                        t.avoidNpc[t.npcEntry | 0x80000000] = now + 20 * MINUTE * IN_MILLISECONDS;
+                    }
+                    SetState(bot, t, BotLifeState::IDLE, now, 0);
+                }
+                break;
+            }
+            Creature* nearNpc = nullptr;
+            if (t.hasDest && bot->GetMapId() == t.destMap && bot->GetExactDist2d(t.destX, t.destY) < 30.0f)
+                nearNpc = bot->FindNearestCreature(t.npcEntry, 30.0f, true);
+            // a giver that walks a path - after it
+            if (!nearNpc && Arrived(bot, t) && ChaseWalkingNpc(bot, t))
+                break;
+            if (nearNpc || Arrived(bot, t))
+            {
+                t.npcChase = 0;
+                Creature* npc = nearNpc;
+                uint32 accepted = npc ? AcceptQuests(bot, npc, t, now) : 0;
+                if (!accepted)
+                {
+                    Count(BLC_GIVER_NOACCEPT);
+                    t.avoidNpc[t.npcEntry] = now + 20 * MINUTE * IN_MILLISECONDS;
+                }
+                SetState(bot, t, BotLifeState::IDLE, now, 0);
+            }
+            break;
+        }
+        case BotLifeState::DO_QUEST:
+        {
+            Quest const* quest = sObjectMgr->GetQuestTemplate(t.questId);
+            QuestStatus status = quest ? bot->GetQuestStatus(t.questId) : QUEST_STATUS_NONE;
+            if (!quest || status != QUEST_STATUS_INCOMPLETE)
+            {
+                SetState(bot, t, BotLifeState::IDLE, now, 0);   // complete -> DecideNext sends us to the ender
+                break;
+            }
+            uint32 progress = QuestProgressValue(bot, quest);
+            if (progress != t.questProgressValue)
+            {
+                t.questProgressValue = progress;
+                t.questProgressTime = now;
+            }
+            else if (now - t.questProgressTime > 6 * MINUTE * IN_MILLISECONDS)
+            {
+                // no progress here: try another spot, give up after a few attempts
+                t.questProgressTime = now;
+                if (++t.questRetarget > 3 || !PickObjectiveDest(bot, t, quest))
+                {
+                    Count(BLC_AB_NOPROGRESS);
+                    t.skipQuests.insert(t.questId);
+                    AbandonQuest(bot, t, t.questId, "no progress");
+                    SetState(bot, t, BotLifeState::IDLE, now, 0);
+                }
+            }
+            break;
+        }
+        case BotLifeState::GO_TURNIN:
+            if (bot->GetQuestStatus(t.questId) != QUEST_STATUS_COMPLETE)
+            {
+                SetState(bot, t, BotLifeState::IDLE, now, 0);
+                break;
+            }
+            // the ender is a quest object
+            if (t.npcIsGo)
+            {
+                GameObject* go = nullptr;
+                if (t.hasDest && bot->GetMapId() == t.destMap && bot->GetExactDist2d(t.destX, t.destY) < 30.0f)
+                    go = bot->FindNearestGameObject(t.npcEntry, 30.0f);
+                if (go || Arrived(bot, t))
+                {
+                    if (!go || !TurnIn(bot, go, t.questId))
+                    {
+                        BotLifeSpawn other;
+                        t.avoidEnder[t.npcEntry | 0x80000000] = now + 10 * MINUTE * IN_MILLISECONDS;
+                        Count(BLC_TURNIN_FAIL);
+                        if (!FindQuestEnder(bot, t.questId, other))
+                        {
+                            t.skipQuests.insert(t.questId);
+                            AbandonQuest(bot, t, t.questId, go ? "turn-in refused" : "ender not at its spawn");
+                        }
+                    }
+                    SetState(bot, t, BotLifeState::IDLE, now, 0);
+                }
+                break;
+            }
+            if (Arrived(bot, t) || (t.hasDest && bot->GetMapId() == t.destMap && bot->GetExactDist2d(t.destX, t.destY) < 30.0f
+                && bot->FindNearestCreature(t.npcEntry, 30.0f, true)))
+            {
+                Creature* npc = bot->FindNearestCreature(t.npcEntry, 30.0f, true);
+                // an ender that walks a path - after it
+                if (!npc && !bot->FindNearestCreature(t.npcEntry, 30.0f, false) && ChaseWalkingNpc(bot, t))
+                    break;
+                t.npcChase = 0;
+                // the ender lies dead at its spot (the other faction, a patrol): wait for the respawn
+                if (!npc && bot->FindNearestCreature(t.npcEntry, 30.0f, false))
+                {
+                    Count(BLC_TURNIN_FAIL);
+                    SetState(bot, t, BotLifeState::REST, now, 90 * IN_MILLISECONDS);
+                    break;
+                }
+                if (!npc || !TurnIn(bot, npc, t.questId))
+                {
+                    if (_debug)
+                        BL_LOG_INFO("playerbots", "BotLife {}: turn in of quest {} at npc {} failed: {} (bot {} {} {} map {})", bot->GetName(),
+                            t.questId, t.npcEntry, npc ? "turn in refused" : "ender not here", bot->GetPositionX(), bot->GetPositionY(),
+                            bot->GetPositionZ(), bot->GetMapId());
+                    // wrong spawn or not reachable: try another ender spawn next time, otherwise give up
+                    BotLifeSpawn other;
+                    t.avoidEnder[t.npcEntry] = now + 10 * MINUTE * IN_MILLISECONDS;
+                    Count(BLC_TURNIN_FAIL);
+                    if (!FindQuestEnder(bot, t.questId, other))
+                    {
+                        t.skipQuests.insert(t.questId);
+                        AbandonQuest(bot, t, t.questId, npc ? "turn-in refused" : "ender not at its spawn");
+                    }
+                }
+                SetState(bot, t, BotLifeState::IDLE, now, 0);
+            }
+            break;
+        default:
+            break;
+    }
+}
+
+// an idle bot: hand in, work on or fetch quests. True when a quest order was given
+bool BotLifeMgr::QuestDecide(Player* bot, BotLifeInfo& t, uint32 now)
+{
+    // 1. finished quests -> turn in
+    for (uint16 slot = 0; slot < MAX_QUEST_LOG_SIZE; ++slot)
+    {
+        uint32 questId = bot->GetQuestSlotQuestId(slot);
+        if (!questId || bot->GetQuestStatus(questId) != QUEST_STATUS_COMPLETE || t.skipQuests.count(questId))
+            continue;
+        BotLifeSpawn ender;
+        if (FindQuestEnder(bot, questId, ender))
+        {
+            SetState(bot, t, BotLifeState::GO_TURNIN, now, 12 * MINUTE * IN_MILLISECONDS + WalkTime(bot, ender));
+            t.questId = questId;
+            t.npcEntry = ender.entry;
+            t.npcIsGo = ender.go;
+            SetDest(t, ender.map, ender.x, ender.y, ender.z, 4.0f);
+            return true;
+        }
+        Count(BLC_AB_NOENDER);
+        t.skipQuests.insert(questId);
+        if (QuestElsewhere(bot, questId))
+            AbandonQuest(bot, t, questId, "quest is on another map", false);   // the bot was moved: not the quest's fault
+        else
+            AbandonQuest(bot, t, questId, "no ender in reach");
+    }
+
+    // 2. unfinished quests -> go work on them, in a world party those that are done together first
+    std::vector<uint16> slots(MAX_QUEST_LOG_SIZE);
+    std::iota(slots.begin(), slots.end(), uint16(0));
+    if (t.party == BOTLIFE_PARTY_WORLD)
+        std::stable_partition(slots.begin(), slots.end(), [&](uint16 slot)
+        {
+            uint32 const id = bot->GetQuestSlotQuestId(slot);
+            return id && PartyPrefersQuest(bot, id);
+        });
+    for (uint16 slot : slots)
+    {
+        uint32 questId = bot->GetQuestSlotQuestId(slot);
+        // failed (event, escort or timer): drop it, as a player does. It stayed in the
+        // log for good and was never tried again.
+        if (questId && bot->GetQuestStatus(questId) == QUEST_STATUS_FAILED && !t.skipQuests.count(questId))
+        {
+            t.skipQuests.insert(questId);
+            AbandonQuest(bot, t, questId, "failed (event, escort or timer)");
+            continue;
+        }
+        if (!questId || bot->GetQuestStatus(questId) != QUEST_STATUS_INCOMPLETE || t.skipQuests.count(questId))
+            continue;
+        Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
+        // no objectives and still incomplete: the core would have completed it on accept
+        if (quest && quest->GetObjectives().empty() && bot->GetQuestStatus(questId) == QUEST_STATUS_INCOMPLETE && bot->CanCompleteQuest(questId))
+        {
+            bot->CompleteQuest(questId);
+            if (IsWalker(bot))
+                BL_LOG_INFO("playerbots", "WALK {} lvl {}: completed {} \"{}\" (no objectives, was incomplete)", bot->GetName(), uint32(bot->GetLevel()), questId, quest->GetLogTitle());
+            continue;
+        }
+        // it came with a chain (auto accept) and the bot cannot do it: done, the chain goes on
+        if (quest && !GetPlan(quest).supported && SkipQuest(bot, quest))
+            continue;
+        // a walker tries a quest of the bad list as well: the log has to show why it fails
+        if (!quest || !GetPlan(quest).supported || (IsBadQuest(questId) && !IsWalker(bot)))
+        {
+            Count(BLC_AB_UNSUPPORTED);
+            t.skipQuests.insert(questId);
+            AbandonQuest(bot, t, questId, !quest ? "no template" : IsBadQuest(questId) ? "marked bad" : "objective not supported");
+            continue;
+        }
+        auto started = t.questStarted.find(questId);
+        if (started == t.questStarted.end())
+            t.questStarted[questId] = now;
+        else if (now - started->second > _questTimeout)
+        {
+            Count(BLC_AB_TIMEOUT);
+            t.skipQuests.insert(questId);
+            AbandonQuest(bot, t, questId, "quest timeout");
+            continue;
+        }
+        SetState(bot, t, BotLifeState::DO_QUEST, now, _questTimeout);
+        t.questId = questId;
+        t.questRetarget = 0;
+        t.questIdleSince = 0;
+        t.questProgressValue = QuestProgressValue(bot, quest);
+        t.questProgressTime = now;
+        if (PickObjectiveDest(bot, t, quest))
+            return true;
+        Count(BLC_AB_NODEST);
+        t.skipQuests.insert(questId);
+        if (QuestElsewhere(bot, questId))
+            AbandonQuest(bot, t, questId, "quest is on another map", false);
+        else
+            AbandonQuest(bot, t, questId, "no objective source in reach");
+        SetState(bot, t, BotLifeState::IDLE, now, 0);
+    }
+
+    // 3. look for a quest giver (always for a death knight in its starting chain)
+    if (bot->GetLevel() <= _questMaxLevel && ActiveQuestCount(bot) < _maxQuests && (urand(0, 99) < 70 || DeathKnightChainOpen(bot) || IsWalker(bot)))
+    {
+        BotLifeSpawn giver;
+        if (FindQuestGiver(bot, t, giver))
+        {
+            SetState(bot, t, BotLifeState::GO_QUESTGIVER, now, 10 * MINUTE * IN_MILLISECONDS + WalkTime(bot, giver));
+            t.npcEntry = giver.entry;
+            t.npcIsGo = giver.go;
+            SetDest(t, giver.map, giver.x, giver.y, giver.z, 4.0f);
+            return true;
+        }
+        // a walker with an empty log and no quest giver of its zones in reach is brought to one
+        if (IsWalker(bot) && !ActiveQuestCount(bot) && BringWalker(bot, t, now))
+            return true;
+    }
+    return false;
+}
+
+// the act step of a bot in a quest state: true when BotLife moved or acted, false leaves the tick to the engine
+bool BotLifeMgr::QuestAct(PlayerbotAI* botAI, BotLifeInfo& t, uint32 now)
+{
+    Player* bot = botAI->GetBot();
+    switch (t.state)
+    {
+        case BotLifeState::GO_QUESTGIVER:
+        case BotLifeState::GO_TURNIN:
+            // on an errand: only fight when attacked
+            return Travel(bot, t, now);
+        case BotLifeState::DO_QUEST:
+        {
+            if (!t.hasDest)
+                return false;
+            // the companion of the quest is called up before setting out, not among the enemies
+            if (!bot->IsInCombat() && UseCompanionItem(bot, t, now))
+                return true;
+            // an encounter that starts with a conversation (the target is not attackable yet)
+            if (StartEventCreature(bot, t, now))
+                return true;
+            // braziers and the like that the player has to click during an encounter
+            if (ClickEventCreature(bot, t, now))
+                return true;
+            float d = bot->GetMapId() == t.destMap ? bot->GetExactDist(t.destX, t.destY, t.destZ) : 99999.0f;
+            if (t.questPoint ? !Arrived(bot, t) : d > QUEST_AREA_RADIUS)
+            {
+                // no TravelBlockedByTarget hold here: the
+                // playerbots engine does not attack that target, so the bot stood still until the quest timed out. Attacked, it still fights.
+                return Travel(bot, t, now);
+            }
+            if (t.useGo.IsEmpty() && now >= t.nextGoSearch)
+            {
+                t.nextGoSearch = now + 5000;
+                FindQuestObject(bot, t);
+            }
+            if (!t.useGo.IsEmpty())
+            {
+                t.questIdleSince = 0;
+                return UseQuestObject(bot, t, now);
+            }
+            // an item whose equip spell gives the credit, in the bags: put it on
+            if (EquipQuestItem(bot, t, now))
+            {
+                t.questIdleSince = 0;
+                return true;
+            }
+            // the item of the quest makes the objective item or completes the quest
+            if (UseQuestItem(bot, t, now))
+            {
+                t.questIdleSince = 0;
+                return true;
+            }
+            // something a vendor sells
+            if (BuyQuestItem(bot, t, now))
+            {
+                t.questIdleSince = 0;
+                return true;
+            }
+            // somebody to talk to, or to use the quest item on
+            if (InteractQuestCreature(botAI, t, now))
+            {
+                t.questIdleSince = 0;
+                return true;
+            }
+            // go for the quest creatures ourselves: the engine's grind target prefers whatever is closest
+            if (EngageQuestCreature(botAI, t, now))
+            {
+                t.questIdleSince = 0;
+                return true;
+            }
+            // nothing here to fight or to open (dead or looted - other bots work on the same quest):
+            // after twenty seconds on to another spawn of what the quest still needs, instead of waiting for a respawn
+            if (bot->IsInCombat())
+                t.questIdleSince = 0;
+            else if (!t.questIdleSince)
+                t.questIdleSince = now;
+            else if (now - t.questIdleSince > 20000)
+            {
+                t.questIdleSince = 0;
+                if (Quest const* quest = sObjectMgr->GetQuestTemplate(t.questId))
+                    if (PickRoamDest(bot, t, quest))
+                    {
+                        Count(BLC_QUEST_ROAM);
+                        return Travel(bot, t, now);
+                    }
+            }
+            return false;   // engine grinds, GrindTargetValue prefers quest targets
+        }
+        default:
+            return false;
+    }
+}
+
+// The playerbots engine seeds idle random bots to its duel spots (Razor Hill, Goldshire, ...) and teleports a seeded bot that
+// is more than 40 yd away back every few seconds. A bot of the quest engine never got to its quest that way. The seeder skips
+// a bot that is registered: register it at a spot that does not exist, which counts for no spot and is never leashed. An entry
+// lives 30 seconds, so a bot that leaves the level band is free for the duel spots again.
+void BotLifeMgr::KeepOffDuelSpots(PlayerbotAI* botAI, BotLifeInfo& t, uint32 now)
+{
+    if (now < t.nextDuelSpotHold)
+        return;
+    t.nextDuelSpotHold = now + 10000;
+    Player* bot = botAI->GetBot();
+    sDuelSpotMgr->Leave(bot->GetGUID());   // a seeding that is still to be handed over goes too
+    sDuelSpotMgr->Heartbeat(bot->GetGUID(), std::numeric_limits<uint32>::max(), bot->GetTeamId(), false, false);
+    if (botAI->GetRpgInfo().GetStatus() == RPG_DUEL_SPOT)
+        botAI->GetRpgInfo().ChangeToIdle();
+}
+
+// The random bot manager teleports a bot on every level-up, every few hours and when it has been dead for some minutes: the quest
+// log was worthless after that. A bot that keeps dying where it is may go.
+bool BotLifeMgr::HoldsTeleport(Player* bot)
+{
+    if (!_enabled || !_loaded || !bot || !bot->IsInWorld() || !sRandomPlayerbotMgr->IsRandomBot(bot))
+        return false;
+    if (Info(bot).party != BOTLIFE_PARTY_NONE)   // its party moves it
+        return true;
+    if (!QuestBand(bot) || !ActiveQuestCount(bot))
+        return false;
+    BotLifeInfo const& t = Info(bot);
+    return !t.relocateAfterDeaths && !(t.dieLoopUntil && getMSTime() < t.dieLoopUntil);
+}
+
+// the same count for both engines: kills, rewarded quests and minutes of the bots of low level
+void BotLifeMgr::QuestStat(Player* bot, char const* what, uint32 id)
+{
+    if (_debug && bot && bot->GetLevel() <= _questMaxLevel + 2 && sRandomPlayerbotMgr->IsRandomBot(bot))
+        BL_LOG_INFO("playerbots", "BLSTAT {} {} lvl {} id {} role {}", bot->GetName(), what, uint32(bot->GetLevel()), id,
+            Info(bot).party != BOTLIFE_PARTY_WORLD || !bot->GetGroup() ? "solo" : bot->GetGroup()->GetLeaderGUID() == bot->GetGUID() ? "leader" : "member");
+}
+
+void BotLifeMgr::QuestStatTick(Player* bot)
+{
+    if (!_debug || !bot || !bot->IsInWorld() || bot->GetLevel() > _questMaxLevel + 2)
+        return;
+    BotLifeInfo& t = Info(bot);
+    uint32 const now = getMSTime();
+    if (now < t.nextStat)
+        return;
+    t.nextStat = now + MINUTE * IN_MILLISECONDS;
+    QuestStat(bot, "minute", ActiveQuestCount(bot));
+}
+
+// BotLife.Debug: a line every 10 seconds for a bot in a quest state - where it is, who moved it, how far the quest is
+void BotLifeMgr::QuestTrace(PlayerbotAI* botAI, bool minimal, bool steered)
+{
+    Player* bot = _debug && _quests && botAI ? botAI->GetBot() : nullptr;
+    if (!bot || !bot->IsInWorld() || !QuestBand(bot) || !sRandomPlayerbotMgr->IsRandomBot(bot))
+        return;
+    BotLifeInfo& t = Info(bot);
+    if (t.state != BotLifeState::DO_QUEST && t.state != BotLifeState::GO_TURNIN && t.state != BotLifeState::GO_QUESTGIVER)
+        return;
+    ++(minimal ? t.traceMinimal : steered ? t.traceSteered : t.traceEngine);
+    uint32 const now = getMSTime();
+    if (now - t.traceAt < 10000)
+        return;
+    Quest const* quest = t.questId ? sObjectMgr->GetQuestTemplate(t.questId) : nullptr;
+    Creature* target = t.questTarget.IsEmpty() ? nullptr : ObjectAccessor::GetCreature(*bot, t.questTarget);
+    uint32 pathType = 0, pathPoints = 0;
+    if (target && !bot->isMoving())
+    {
+        PathGenerator path(bot);
+        path.CalculatePath(target->GetPositionX(), target->GetPositionY(), target->GetPositionZ());
+        pathType = path.GetPathType();
+        pathPoints = path.GetPath().size();
+    }
+    BL_LOG_INFO("playerbots", "BLTRACE {} t {} state {} quest {} progress {} pos {:.0f} {:.0f} {:.0f} moved {:.0f} dest {:.0f} yd ticks {}/{}/{} "
+        "alive {} combat {} moving {} motion {} stand {} hp {:.0f} mana {:.0f} target {} ({:.0f} yd) stuck {} loot {} victim {} ustate {:#x} path {:#x}/{} rpg [{}]",
+        bot->GetName(), now / IN_MILLISECONDS, uint32(t.state), t.questId, quest ? QuestProgressValue(bot, quest) : 0,
+        bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ(), Dist2d(t.traceX, t.traceY, bot->GetPositionX(), bot->GetPositionY()),
+        t.hasDest && bot->GetMapId() == t.destMap ? bot->GetExactDist2d(t.destX, t.destY) : -1.0f, t.traceSteered, t.traceEngine, t.traceMinimal,
+        bot->IsAlive(), bot->IsInCombat(), bot->isMoving(), uint32(bot->GetMotionMaster()->GetCurrentMovementGeneratorType()),
+        uint32(bot->GetStandState()), bot->GetHealthPct(), bot->GetMaxPower(POWER_MANA) ? 100.0f * bot->GetPower(POWER_MANA) / bot->GetMaxPower(POWER_MANA) : 0.0f,
+        target ? target->GetEntry() : 0, target ? bot->GetExactDist(target) : 0.0f, t.stuck, t.lootQueue.size(),
+        bot->GetVictim() ? bot->GetVictim()->GetEntry() : 0, (bot->HasUnitState(UNIT_STATE_NOT_MOVE) ? 1u : 0u) | (bot->IsNonMeleeSpellCasted(false) ? 2u : 0u) | (bot->HasUnitState(UNIT_STATE_CHASE_MOVE) ? 4u : 0u), pathType, pathPoints, botAI->GetRpgInfo().ToString());
+    t.traceAt = now;
+    t.traceSteered = t.traceEngine = t.traceMinimal = 0;
+    t.traceX = bot->GetPositionX();
+    t.traceY = bot->GetPositionY();
+}
+
+// a real client reports entering and leaving area triggers (explore quests, boss events); a bot has no client
+void BotLifeMgr::CheckAreaTriggers(Player* bot, BotLifeInfo& t, uint32 now)
+{
+    if (now < t.nextTriggerCheck)
+        return;
+    t.nextTriggerCheck = now + 1000;
+
+    std::vector<uint32> inside;
+    auto it = _triggerCells.find(TriggerCellKey(bot->GetMapId(), bot->GetPositionX(), bot->GetPositionY()));
+    if (it != _triggerCells.end())
+        for (uint32 id : it->second)
+            if (AreaTriggerEntry const* at = sAreaTriggerStore.LookupEntry(id))
+                if (bot->IsInAreaTrigger(at))
+                    inside.push_back(id);
+
+    auto fire = [&](uint32 id, bool entered)
+    {
+        // the layout of this core: trigger id, then the bits "from client" and "entered"
+        WorldPacket packet(CMSG_AREATRIGGER, 5);
+        packet << uint32(id);
+        packet.WriteBit(true);
+        packet.WriteBit(entered);
+        packet.FlushBits();
+        bot->GetSession()->HandleAreaTriggerOpcode(packet);
+    };
+    for (uint32 id : inside)
+        if (std::find(t.insideTriggers.begin(), t.insideTriggers.end(), id) == t.insideTriggers.end())
+        {
+            Count(BLC_AREATRIGGER);
+            if (_debug)
+                BL_LOG_INFO("playerbots", "BotLife {}: area trigger {}", bot->GetName(), id);
+            fire(id, true);
+            if (!bot->IsInWorld() || bot->IsBeingTeleported())
+                return;
+        }
+    for (uint32 id : t.insideTriggers)
+        if (std::find(inside.begin(), inside.end(), id) == inside.end())
+            fire(id, false);
+    t.insideTriggers.swap(inside);
+}
+
+// ---------------------------------------------------------------------------------------------
+// parts that are not here yet (walkers, dungeon bookkeeping)
+
+bool BotLifeMgr::WalkAllows(Player* /*bot*/, Quest const* /*quest*/) const { return true; }   // no walkers: every quest

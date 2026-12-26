@@ -4601,3 +4601,30 @@ void Guild::HandleRequestChallengeUpdate(WorldSession* session)
 
     session->SendPacket(&data);
 }
+
+Item* Guild::GetBankItem(uint8 tabId, uint8 slotId) const
+{
+    return GetItem(tabId, slotId);
+}
+
+void Guild::SetRankInfoSystem(uint32 rankIndex, std::string const& name, uint32 rights, uint32 moneyPerDay, GuildBankRightsAndSlotsVec const& rightsAndSlots)
+{
+    RankInfo* rankInfo = GetRankInfoByIndex(rankIndex);
+    if (!rankInfo)
+        return;
+    rankInfo->SetName(name);
+    rankInfo->SetRights(rights);
+    SetRankBankMoneyPerDay(rankInfo->GetId(), moneyPerDay);
+    for (GuildBankRightsAndSlots const& tabRights : rightsAndSlots)
+        SetRankBankTabRightsAndSlots(rankInfo->GetId(), tabRights);
+
+    WorldPacket data(SMSG_GUILD_EVENT_RANK_CHANGED, 4);
+    data << uint32(rankInfo->GetId());
+    BroadcastPacket(&data);
+}
+
+void Guild::SetBankTabInfoSystem(uint8 tabId, std::string const& name, std::string const& icon)
+{
+    if (BankTab* tab = GetBankTab(tabId))
+        tab->SetInfo(name, icon);
+}
