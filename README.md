@@ -8,7 +8,8 @@ This repository is a complete server: the core and playerbots of
 playerbots module does the fighting, the resting and most of the gear. BotLife decides what a bot that is on its own does with its
 time.
 
-> **Beta.** Make a backup of your databases before you try it. Quests, dungeons and raids have not been tested by a human player yet.
+> **Beta.** Make a backup of your databases before you try it. Quests, dungeons and raids have hardly been tested by
+> human players yet. See [what has been tested](#what-has-been-tested-and-how) and [what we are working on now](#what-we-are-working-on-now).
 
 ## What it does
 
@@ -70,6 +71,24 @@ periodic randomizing of level, gear, bags and gold. Set it to 0 for the behaviou
 Game master commands: `.botlife guilds`, `.botlife taxi status`, `.botlife taxi nodes <bot>`,
 `.botlife taxi go <bot> <x> <y> <z>`, `.botlife ferry status` and `.botlife ferry go <bot> <map>`. They need the permission of `.pmon` (1345).
 
+## Versions
+
+| Part | Tested with v0.1.0-beta |
+|---|---|
+| Game client | 5.4.8, build 18414 |
+| Core and playerbots | LoA-Pandaria-Playerbots, commit `982a75d95` |
+| Operating system | Ubuntu 24.04 |
+| Compiler | GCC 13.3, CMake 3.28, Boost 1.83 |
+| Database | MySQL 8.0.46 from Ubuntu |
+
+Other systems and versions may work, but we have not tried them. **MySQL 9.7 LTS** is being tried on a test server: moving a small
+sample database from 8.0 through 8.4 to 9.7 went well, but the world server has not run on it yet. Do not use it for a real server. One
+difference we know: `MD5()` and `SHA1()` are no longer built in, they need the component `component_classic_hashing`.
+
+Keep MySQL up to date. The security fixes of November 2026 (such as CVE-2026-127428) are in the Ubuntu 24.04 package
+8.0.46-0ubuntu0.24.04.6, and in 8.4.13.1 and 9.7.4.1 from Oracle. Let MySQL listen on 127.0.0.1 only when the world server runs on
+the same machine.
+
 ## Bug reports from inside the game
 
 Players install the addon by copying `modules/mod_botlife_report/addon/BotLifeReport` to `Interface/AddOns`. It adds a small
@@ -93,7 +112,30 @@ addon stays empty. If you show the texts on a website, escape them, because they
 + Automated runs on a test server, with the version this one was prepared from: the bags, the gold and the
   levels of the bots were compared before and after, and scripted clients queued for dungeons with bots.
 + The owner has looked at BotLife on their own server, and the report addon works there.
-+ Quests, dungeons and raids have **not** been tested by a human player yet.
++ A first user reported that bots do too little damage on large groups of enemies in tier 14 and do not know the boss fights. We have not
+  repeated this on our test server yet. Apart from that report, quests, dungeons and raids have **not** been tested by human players.
+
+These results are from the version we are working on now. They are **not** in v0.1.0-beta:
+
++ Dungeons: groups of five bots killed the last boss in 47 of 50 runs in six dungeons: Blackfathom Deeps, Gnomeregan, Uldaman, Dire Maul
+  (Warpwood Quarter), Shado-Pan Monastery and Gate of the Setting Sun. Every boss was dead in 42 of the 50 runs.
++ Dungeon finder: in three rounds in a row all 9 groups were complete and inside within 60 seconds.
++ A scripted player with four bots it had called finished a dungeon, with all four bosses, in 8 minutes.
++ Warsong Gulch with bots was played to the end, but the scripted player had to be revived five times with a game master command.
+
+## What we are working on now
+
+Last updated: 27 December 2026.
+
++ **v0.2.0-beta**, with the dungeon and dungeon finder work above. It is being built and checked; there is no release date yet.
++ **Orders to bots.** Eight orders failed in our test: `stay`, `move from group`, `pull`, `co`, `nc`, `flee`, `max dps` and `stats`.
+  Fixes are written and will be tested next.
++ **Damage on large pulls.** We are going to measure the damage of each specialization against one and against fifteen enemies.
++ **Memory.** The world server grows by about 0.15 GB per hour with 600 bots. We are looking for the cause.
++ **Quests above level 10.** Bots finish many more quests in our tests, but they also die too often. That comes first.
++ **Guild recruiters**: NPCs that help new players find a guild.
++ **MySQL 9.7**, see [Versions](#versions).
++ **Later:** heroic dungeons, then raids.
 
 ## What is missing
 
