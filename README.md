@@ -43,6 +43,14 @@ one also gives the guild bankers and **overwrites** the names and rights of its 
 Bots keep their belongings: `AiPlayerbot.KeepRandomBotItems` (`playerbots.conf`, on by default here) stops the
 periodic randomizing of level, gear, bags and gold. Set it to 0 for the behaviour of the playerbots module without BotLife.
 
+## Who works on this now
+
+| | |
+|---|---|
+| [quietpatcher](https://github.com/quietpatcher) | BotLife, and fixes for the core |
+| [1LineAtaTime](https://github.com/1LineAtaTime) | Maintainer of [LoA-Pandaria-Playerbots](https://github.com/1LineAtaTime/LoA-Pandaria-Playerbots), the core and playerbots that BotLife is built on |
+| [oiuv](https://github.com/oiuv), [alex-r-bi](https://github.com/alex-r-bi), [Brass-Ebort](https://github.com/Brass-Ebort), [leelf00](https://github.com/leelf00), [DeltaTho](https://github.com/DeltaTho) | Contributors to LoA-Pandaria-Playerbots since October 2026 |
+
 ## Installation
 
 1. Build this repository from source and set up the game data, the databases and the configuration as described in the
@@ -161,8 +169,9 @@ expected to happen.
 
 ## Credits and license
 
-+ 1LineAtaTime and contributors, for LoA-Pandaria-Playerbots, which this module is built on.
-+ The authors of the Legends of Azeroth Pandaria Project; see [THANKS](THANKS.md).
++ The people who work on this now are [at the top of this page](#who-works-on-this-now).
++ The authors of the Legends of Azeroth Pandaria Project and the older projects it comes from are in the
+  [archive](doc/archive/THANKS.md).
 + The AzerothCore mod-playerbots project, where the playerbots module comes from.
 
 BotLife is free software under the GNU General Public License, version 2 or (at your option) any later version. See [COPYING](COPYING.md).

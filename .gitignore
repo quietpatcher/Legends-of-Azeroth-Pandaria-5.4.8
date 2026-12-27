@@ -10,14 +10,9 @@ build-ninja/
 /bin
 bin/
 obj/
-# local isolated test server runtime state (issue #1) - never commit
-/testserver/runtime/
-# Python bytecode caches (testserver/headless.py tooling)
+# Python bytecode caches
 __pycache__/
 *.pyc
-
-# local backups of test confs
-testserver/confs/*.bak-*
 
 # private local defaults for the headless client (credentials; never commit)
 headless.local.json
