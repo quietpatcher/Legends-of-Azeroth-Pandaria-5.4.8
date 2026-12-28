@@ -457,7 +457,7 @@ void PlayerbotAI::HandleCommand(uint32 type, std::string const text, Player* fro
     if (type == CHAT_MSG_RAID_WARNING && filtered.find(bot->GetName()) != std::string::npos &&
         filtered.find("award") == std::string::npos)
     {
-        chatCommands.push_back(BotChatCommand("warning", fromPlayer, type));
+        QueueChatCommand("warning", fromPlayer, type);
         return;
     }
 
@@ -494,7 +494,7 @@ void PlayerbotAI::HandleCommand(uint32 type, std::string const text, Player* fro
             }
         }
 
-        chatCommands.push_back(BotChatCommand(remaining, fromPlayer, type, time(nullptr) + index));
+        QueueChatCommand(remaining, fromPlayer, type, time(nullptr) + index);
     }
     else if (filtered == "reset")
     {
@@ -502,19 +502,69 @@ void PlayerbotAI::HandleCommand(uint32 type, std::string const text, Player* fro
     }
     else
     {
-        chatCommands.push_back(BotChatCommand(filtered, fromPlayer, type));
+        QueueChatCommand(filtered, fromPlayer, type);
     }
 }
 
-// #173. Ported from AC Bot/PlayerbotAI.cpp:577-613; drains the queue HandleCommand() fills, one
+// Beyond AC: the queue stands still while the bot casts, teleports or is steered by PreUpdateHook. The last orders count.
+void PlayerbotAI::QueueChatCommand(std::string const& command, Player* fromPlayer, uint32 type, time_t time)
+{
+    constexpr std::size_t MAX_CHAT_COMMANDS = 10;
+    while (chatCommands.size() >= MAX_CHAT_COMMANDS)
+        chatCommands.pop_front();
+
+    chatCommands.push_back(BotChatCommand(command, fromPlayer->GetGUID(), type, time));
+
+    // An inactive bot sleeps for PassiveDelay (10 s) at a time: a player who whispers to it got the answer that much later. Only a
+    // whisper: a line in a channel goes to every random bot.
+    if (type == CHAT_MSG_WHISPER && !_allowActive[ALL_ACTIVITY] && !fromPlayer->GetSession()->IsBot())
+        nextAICheckDelay = 0;
+}
+
+bool PlayerbotAI::HasWaitingChatCommand(bool whisperOnly)
+{
+    if (!_lastChatCommand.empty() && _currentEngine->HasChatCommand(_lastChatCommand))
+        return true;
+
+    time_t const now = time(nullptr);
+    for (BotChatCommand& command : chatCommands)
+        if (!command.IsExpired(now) && command.GetTime() <= now && (!whisperOnly || command.GetType() == CHAT_MSG_WHISPER))
+            return true;
+
+    return false;
+}
+
+// #173. Ported from AC Bot/PlayerbotAI.cpp:577-613; reads the queue HandleCommand() fills, one
 // ExternalEventHelper::ParseChatCommand() per queued entry, once its per-entry delay (used by the
 // "queue " raid stagger above) has elapsed.
+// Beyond AC: the engine gets one command at a time. The engine runs one action per tick, and an action that changes
+// a strategy ("follow", "stay") empties the action queue (Engine::Init). With two commands in one tick the second was
+// dropped without an answer, and the order was that of the trigger list, not the order in which they were given.
 void PlayerbotAI::HandleCommands()
 {
+    // the engine does not run in this tick: DoNextAction() waits for the master or only changes the engine
+    if ((GetMaster() && GetMaster()->IsBeingTeleported()) ||
+        (_currentEngine == _engines[BOT_STATE_DEAD]) == bot->IsAlive())
+        return;
+
+    if (!_lastChatCommand.empty())
+    {
+        if (_currentEngine->HasChatCommand(_lastChatCommand))
+            return;
+
+        _lastChatCommand.clear();
+    }
+
     ExternalEventHelper helper(_aiObjectContext);
 
     for (auto it = chatCommands.begin(); it != chatCommands.end();)
     {
+        if (it->IsExpired(time(nullptr)))
+        {
+            it = chatCommands.erase(it);
+            continue;
+        }
+
         time_t& checkTime = it->GetTime();
         if (checkTime && time(nullptr) < checkTime)
         {
@@ -522,15 +572,26 @@ void PlayerbotAI::HandleCommands()
             continue;
         }
 
-        Player* owner = it->GetOwner();
+        Player* owner = ObjectAccessor::FindConnectedPlayer(it->GetOwnerGuid());
         if (!owner || it->GetCommand().empty())
         {
             it = chatCommands.erase(it);
             continue;
         }
 
-        helper.ParseChatCommand(it->GetCommand(), owner);
+        std::string const command = it->GetCommand();
         it = chatCommands.erase(it);
+
+        // the sender may have left the group while the command waited (AC Bot/PlayerbotAI.cpp:644)
+        if (!GetSecurity()->CheckLevelFor(IsAllowedCommand(command) ? PLAYERBOT_SECURITY_INVITE : PLAYERBOT_SECURITY_ALLOW_ALL,
+                true, owner))
+            continue;
+
+        if (helper.ParseChatCommand(command, owner))
+        {
+            _lastChatCommand = command;
+            break;
+        }
     }
 }
 
@@ -1509,7 +1570,10 @@ void PlayerbotAI::UpdateAI(uint32 elapsed, bool minimal)
     // runs the engine. AC returns from the whole UpdateAI while the bot is being teleported
     // (AC :355-357); this fork's UpdateAI does not, so the same gate is applied here.
     if (!bot->IsBeingTeleported())
+    {
         UpdateAIGroupMaster();
+        EndOrdersWithoutMaster();
+    }
 
     // Update internal AI
     UpdateAIInternal(elapsed, minimal);
@@ -2147,6 +2211,42 @@ std::vector<std::string> PlayerbotAI::GetStrategies(BotState type)
     return e->GetStrategies();
 }
 
+// A bot only listens to its master. When that master left the group, logged out or was replaced by a bot, no order could
+// reach the bot any more and it stayed passive, or stood still, for good.
+void PlayerbotAI::EndOrdersWithoutMaster()
+{
+    if (!HasStrategy("passive", BOT_STATE_NON_COMBAT) && !HasStrategy("passive", BOT_STATE_COMBAT) && !HasStrategy("stay", BOT_STATE_COMBAT))
+        return;
+
+    // a player who lets the bot code play the own character ("self") is a real player as well
+    if (HasRealPlayerMaster() && GetSecurity()->CheckLevelFor(PLAYERBOT_SECURITY_ALLOW_ALL, true, master))
+        return;
+
+    EndMasterOrders();
+}
+
+void PlayerbotAI::EndMasterOrders()
+{
+    for (BotState state : { BOT_STATE_NON_COMBAT, BOT_STATE_COMBAT })
+        if (HasStrategy("passive", state))
+            ChangeStrategy("-passive", state);
+    EndStayOrder();
+}
+
+void PlayerbotAI::EndStayOrder()
+{
+    // The order "stay" is in both strategy sets. When the master releases the spirit it only comes in the one outside combat;
+    // that is no order and ends when the master is back.
+    if (!HasStrategy("stay", BOT_STATE_COMBAT))
+        return;
+    ChangeStrategy("-stay", BOT_STATE_COMBAT);
+    if (HasStrategy("stay", BOT_STATE_NON_COMBAT))
+        ChangeStrategy(bot->GetGroup() && !bot->InBattleground() ? "+follow,-stay" : "-stay", BOT_STATE_NON_COMBAT);
+    PositionMap& positions = _aiObjectContext->GetValue<PositionMap&>("position")->Get();
+    positions["stay"].Reset();
+    positions["return"].Reset();
+}
+
 // #639 (AC parity, AC Bot/PlayerbotAI.cpp:541, 549-608): AC keeps the whole group-master upkeep in
 // UpdateAIGroupMaster(), which UpdateAI() calls once per tick BEFORE UpdateAIInternal() - i.e. before
 // the queued packets are turned into trigger events and before Engine::DoNextAction(). This fork ran
@@ -2194,6 +2294,36 @@ void PlayerbotAI::UpdateAIGroupMaster()
         TC_LOG_DEBUG("playerbots", "[MASTER] %s: releasing BG master %s (left the raid group)",
                      bot->GetName().c_str(), master->GetName().c_str());
         SetMaster(nullptr);
+    }
+
+    // Beyond AC: the real player who is the master left this group or was voted out, and another real player is still in it. The
+    // bot takes no orders from a player who is not its master, so that player gets the bot. Only random bots change hands: the
+    // bots a player brought along stay with that player. A GM may give orders from outside the group and keeps the bot. A master
+    // who is in a battleground meanwhile still has this group as the original one.
+    if (!inPvpRaid && sRandomPlayerbotMgr->IsRandomBot(bot) && HasRealPlayerMaster() && master->GetGroup() != group
+        && master->GetOriginalGroup() != group)
+    {
+        Player* heir = nullptr;
+        for (GroupReference* gref = group->GetFirstMember(); gref; gref = gref->next())
+        {
+            Player* member = gref->GetSource();
+            if (!member || member == bot || !member->IsInWorld() || !member->IsInSameRaidWith(bot))
+                continue;
+            PlayerbotAI* memberBotAI = GET_PLAYERBOT_AI(member);
+            if (memberBotAI && !memberBotAI->IsRealPlayer())
+                continue;
+            if (!heir || member->GetGUID() == group->GetLeaderGUID())
+                heir = member;
+        }
+        if (heir && !GetSecurity()->CheckLevelFor(PLAYERBOT_SECURITY_ALLOW_ALL, true, master))
+        {
+            EndMasterOrders();
+            SetMaster(heir);
+            ResetStrategies();
+            ChangeStrategy("+follow", BOT_STATE_NON_COMBAT);
+            TellMaster("Hello, I follow you!");
+            return;
+        }
     }
 
     PlayerbotAI* masterBotAI = nullptr;

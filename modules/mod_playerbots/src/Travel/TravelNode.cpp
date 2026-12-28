@@ -1337,7 +1337,7 @@ TravelNodeRoute TravelNodeMap::getRoute(TravelNode* start, TravelNode* goal, Pla
             TravelNode* homeNode = TravelNodeMap::instance().getNode(AI_VALUE(WorldPosition, "home bind"), nullptr, 10.0f);
             if (homeNode)
             {
-                TravelNode*& portSlot = TravelNodeMap::instance().teleportNodes[bot->GetGUID()][8690];
+                TravelNode*& portSlot = TravelNodeMap::instance().teleportNode(bot->GetGUID(), 8690);
                 if (!portSlot)
                     portSlot = new PortalNode(start);
 
@@ -1545,11 +1545,9 @@ TravelNodeRoute TravelNodeMap::getRoute(WorldPosition startPos, WorldPosition en
     if (bot && !bot->HasSpellCooldown(8690))
     {
         startPath.clear();
-        TravelNode* botNode = TravelNodeMap::instance().teleportNodes[bot->GetGUID()][0];
-        {
+        TravelNode*& botNode = TravelNodeMap::instance().teleportNode(bot->GetGUID(), 0);
+        if (!botNode)
             botNode = new TravelNode(startPos, "Bot Pos", false);
-            TravelNodeMap::instance().teleportNodes[bot->GetGUID()][0] = botNode;
-        }
 
         botNode->setPoint(startPos);
 

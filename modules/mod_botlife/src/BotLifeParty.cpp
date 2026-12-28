@@ -69,6 +69,11 @@ static bool InLavaOrSlime(Player const* p)
         MAP_LIQUID_TYPE_MAGMA | MAP_LIQUID_TYPE_SLIME, nullptr, p->GetCollisionHeight()) & MAP_LIQUID_STATUS_IN_CONTACT) != 0;
 }
 
+static bool OnShelledGround(Player const* p)
+{
+    return BotLifeShelledGround(p->GetMapId(), p->GetPositionX(), p->GetPositionY(), p->GetPositionZ());
+}
+
 namespace
 {
     constexpr float PARTY_GATHER_DIST = 45.0f;       // leader waits when a member is further away
@@ -355,7 +360,7 @@ void BotLifeMgr::RecordDungeonRun(BotLifeDungeon const& d, BotLifeParty const& p
         ++_dungeonRecord[d.id].second;
     std::string name = d.name;
     PlayerbotsDatabase.EscapeString(name);
-    PlayerbotsDatabase.Execute(BL_SQL("INSERT INTO botlife_dungeon_runs (ts, dungeon, name, raid, leader_level, result, kills, bosses, bosses_total, wipes, minutes) "
+    BotLifeExecute(BL_SQL("INSERT INTO botlife_dungeon_runs (ts, dungeon, name, raid, leader_level, result, kills, bosses, bosses_total, wipes, minutes) "
         "VALUES (UNIX_TIMESTAMP(), {}, '{}', {}, {}, '{}', {}, {}, {}, {}, {})", d.id, name, d.raid ? 1 : 0, leader ? uint32(leader->GetLevel()) : 0,
         result, leaderAI ? sBotLife->Info(leader).dungeonKills : 0, bossesKilled, bossesTotal, party.wipes,
         (now - party.formedAt) / MINUTE / IN_MILLISECONDS));
@@ -364,7 +369,7 @@ void BotLifeMgr::RecordDungeonRun(BotLifeDungeon const& d, BotLifeParty const& p
     {
         std::string alive = count.alive.substr(0, 500);
         PlayerbotsDatabase.EscapeString(alive);
-        PlayerbotsDatabase.Execute(BL_SQL("INSERT INTO botlife_dungeon_missed (ts, dungeon, name, leader, result, bosses, bosses_total, alive) "
+        BotLifeExecute(BL_SQL("INSERT INTO botlife_dungeon_missed (ts, dungeon, name, leader, result, bosses, bosses_total, alive) "
             "VALUES (UNIX_TIMESTAMP(), {}, '{}', '{}', '{}', {}, {}, '{}')", d.id, name, leader ? leader->GetName() : std::string(), result,
             count.down, count.total, alive));
     }
@@ -373,7 +378,8 @@ void BotLifeMgr::RecordDungeonRun(BotLifeDungeon const& d, BotLifeParty const& p
 
 bool BotLifeDungeonHandInPending(Player* leader);   // BotLifeDungeon.cpp
 bool BotLifeFinalBossDown(Player* leader, uint32 dungeonId);   // BotLifeDungeon.cpp
-bool BotLifeNaralexOpen(Player* leader);   // , BotLifeDungeon.cpp
+bool BotLifeNaralexOpen(Player* leader);   // BotLifeDungeon.cpp
+bool BotLifeAltarBossLeft(Player* leader, uint32 dungeonId);
 bool BotLifeHasFinalBoss(uint32 dungeonId);   // BotLifeDungeon.cpp
 
 struct NavMeshTile
@@ -479,7 +485,8 @@ bool BotLifeMgr::MaintainInstanceParty(Group* group, BotLifeParty& party, Player
             sBotLife->Info(leader).dungeonKills, sBotLife->Info(leader).dungeonBosses, d.bosses, party.wipes, (now - party.formedAt) / MINUTE / IN_MILLISECONDS);
         return true;
     }
-    if (now >= party.until)
+    // the last boss is dead and only the hand-in of the quests or the end of a fight is waited for: five minutes more
+    if (now >= party.until && !(finalDown && now - party.until < 5 * MINUTE * IN_MILLISECONDS))
     {
         Count(BLC_DUNGEON_TIMEOUT);
         RecordDungeonRun(d, party, leader, "timeout", now);
@@ -593,7 +600,8 @@ bool BotLifeMgr::MaintainInstanceParty(Group* group, BotLifeParty& party, Player
     if (partyFights)
         party.lastFightTime = now;
     // not before Mutanus: the spawn bosses are all down while the event still has to be walked and run
-    bool allBossesDown = leaderAI && d.bosses && sBotLife->Info(leader).dungeonBosses >= d.bosses && !BotLifeNaralexOpen(leader);
+    bool allBossesDown = leaderAI && d.bosses && sBotLife->Info(leader).dungeonBosses >= d.bosses && !BotLifeNaralexOpen(leader)
+        && !BotLifeAltarBossLeft(leader, d.id);
     // the leader counts every creature that is a boss somewhere, also one that is not on the list of this entry (Princess Moira beside the
     // Emperor, a boss of the other wing of Blackrock Depths): the bosses themselves have the last word
     if (allBossesDown)
@@ -682,7 +690,11 @@ bool BotLifeMgr::MaintainInstanceParty(Group* group, BotLifeParty& party, Player
     bool const eventRuns = d.map == 269 && leader->GetMapId() == d.map && leader->GetInstanceScript()
         && leader->GetInstanceScript()->GetData(1) == IN_PROGRESS   // TYPE_MEDIVH (the_black_morass.h)
         && now - party.formedAt < 35 * MINUTE * IN_MILLISECONDS;
-    if (!bosses && !eventRuns && now - party.formedAt > (HasKillGate(d.map) || d.map == 938 || d.map == 209 || d.map == 90 || d.map == 994 ? 30u : 18u) * MINUTE * IN_MILLISECONDS)
+    // the lead has a boss as its target: on its way to him, or in the fight. Dire Maul: two parties were sent home at 4 and 44 yards from
+    // Zevrim Thornhoof. Such a party gets the thirty minutes of the dungeons with a long way to the first boss
+    bool const bossAhead = leaderAI && now - party.formedAt < 30 * MINUTE * IN_MILLISECONDS && leader->GetMapId() == d.map
+        && IsBossSpawn(d.map, sBotLife->Info(leader).dungeonTarget);
+    if (!bosses && !eventRuns && !bossAhead && now - party.formedAt > (HasKillGate(d.map) || d.map == 938 || d.map == 209 || d.map == 90 || d.map == 994 ? 30u : 18u) * MINUTE * IN_MILLISECONDS)
     {
         Count(BLC_DUNGEON_STALLED);
         RecordDungeonRun(d, party, leader, "stalled", now);
@@ -714,8 +726,12 @@ bool BotLifeMgr::MaintainInstanceParty(Group* group, BotLifeParty& party, Player
         if (p->IsAlive())
             s_down.erase(p->GetGUID().GetCounter());
         else if (!p->IsBeingTeleported() && s_down.insert(p->GetGUID().GetCounter()).second)
+        {
+            if (leaderAI && OnShelledGround(p))
+                ++sBotLife->Info(leader).shelledDeaths;
             BL_LOG_INFO("playerbots", "BotLife: {} is down in {}, map {} at {:.0f} {:.0f} {:.0f}, in lava or slime {}",
                 p->GetName(), d.name, p->GetMapId(), p->GetPositionX(), p->GetPositionY(), p->GetPositionZ(), InLavaOrSlime(p) ? 1 : 0);
+        }
     }
 
     // the minute after a wipe, every member every 3 seconds (world thread only)
@@ -930,10 +946,23 @@ bool BotLifeMgr::MaintainInstanceParty(Group* group, BotLifeParty& party, Player
         {
             // died in lava or slime - gets up at the anchor, not in it again (Ragefire Chasm death loop)
             inHarm = InLavaOrSlime(p);
+            bool const diedShelled = OnShelledGround(p);
             p->ResurrectPlayer(0.7f);
             p->SpawnCorpseBones();
             Count(BLC_DUNGEON_REZ);
+            // under bombs nobody gets up: they do so at the anchor, or at the shelter that the anchor walks to when it is under them too
+            inHarm = inHarm || diedShelled;
+            float x = 0.0f, y = 0.0f, z = 0.0f;
+            if (OnShelledGround(anchor) && BotLifeShelter(anchor, x, y, z))
+            {
+                BL_LOG_INFO("playerbots", "BotLife: {} gets up at the shelter in {}", p->GetName(), d.name);
+                QueueTeleport(p, d.map, x + frand(-2.0f, 2.0f), y + frand(-2.0f, 2.0f), z + 0.5f, anchor->GetOrientation());
+                continue;
+            }
         }
+        // nobody is pulled onto shelled ground: the anchor comes to the shelter
+        if (p->FindMap() == anchor->FindMap() && OnShelledGround(anchor))
+            continue;
         if (inHarm || p->FindMap() != anchor->FindMap() || p->GetExactDist(anchor) > 60.0f)
             QueueTeleport(p, anchor->GetMapId(), anchor->GetPositionX() + frand(-2.0f, 2.0f), anchor->GetPositionY() + frand(-2.0f, 2.0f),
                 anchor->GetPositionZ() + 0.5f, anchor->GetOrientation());

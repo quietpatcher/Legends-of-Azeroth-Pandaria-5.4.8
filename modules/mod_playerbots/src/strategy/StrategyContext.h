@@ -34,6 +34,7 @@
 #include "DebugStrategy.h"   // #611 (AC StrategyContext.h:25)
 #include "NonCombatStrategy.h"
 #include "CollisionStrategy.h"  // #271 (AC NonCombatStrategy.h:23-31)
+#include "PassiveStrategy.h"  // AC StrategyContext.h:69
 #include "PullStrategy.h"
 #include "QuestStrategies.h"
 #include "TankAssistStrategy.h"
@@ -98,6 +99,9 @@ public:
 
         creators["formation"] = &StrategyContext::combat_formation;
         creators["move from group"] = &StrategyContext::move_from_group;
+        // AC StrategyContext.h:69. "flee" adds it, "follow", "stay", "grind" and "tank attack" remove it; without this
+        // entry Engine::addStrategy skipped the name without a word.
+        creators["passive"] = &StrategyContext::passive;
 
         creators["tank face"] = &StrategyContext::tank_face;
         creators["threat"] = &StrategyContext::threat;
@@ -212,6 +216,7 @@ private:
     static Strategy* chat(PlayerbotAI* botAI) { return new ChatCommandHandlerStrategy(botAI); }
     static Strategy* combat_formation(PlayerbotAI* ai) { return new CombatFormationStrategy(ai); }
     static Strategy* move_from_group(PlayerbotAI* botAI) { return new MoveFromGroupStrategy(botAI); }
+    static Strategy* passive(PlayerbotAI* botAI) { return new PassiveStrategy(botAI); }  // AC :157
 
     static Strategy* tank_face(PlayerbotAI* botAI) { return new TankFaceStrategy(botAI); }
     static Strategy* threat(PlayerbotAI* botAI) { return new ThreatStrategy(botAI); }

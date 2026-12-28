@@ -3524,23 +3524,22 @@ AuctionHouseBot.Buyer.ChanceFactor = 2
 
 #
 #    AuctionHouseBot.Buyer.Baseprice.QUALITY
-#       Description: Base sellprices in copper for non priced items for each quality.
-#                    The default values are based on average item prices of each quality.
-#       Defaults:    Gray   3504
-#                    White  5429
-#                    Green  21752
-#                    Blue   36463
-#                    Purple 87124
-#                    Orange 214347
-#                    Yellow 407406
+#       Description: Sell price in copper that the buyer assumes for an item that has none, for each quality.
+#                    BotLife sets all of them to 1. With the average prices that stood here before (Gray 3504, White 5429,
+#                    Green 21752, Blue 36463, Purple 87124, Orange 214347, Yellow 407406) the buyer paid 35 to 54 silver and
+#                    more apiece for goods without a sell price that a vendor sells for a few copper, so anybody could buy them
+#                    there and make gold without end. In a test it bought 280 of 280 such auctions, 31,751 gold profit; with 1
+#                    it bought none of the 280, and still 200 of 200 normal auctions.
+#                    When a key is missing from worldserver.conf the server uses the old value.
+#       Defaults:    1
 
-AuctionHouseBot.Buyer.Baseprice.Gray = 3504
-AuctionHouseBot.Buyer.Baseprice.White = 5429
-AuctionHouseBot.Buyer.Baseprice.Green = 21752
-AuctionHouseBot.Buyer.Baseprice.Blue = 36463
-AuctionHouseBot.Buyer.Baseprice.Purple = 87124
-AuctionHouseBot.Buyer.Baseprice.Orange = 214347
-AuctionHouseBot.Buyer.Baseprice.Yellow = 407406
+AuctionHouseBot.Buyer.Baseprice.Gray = 1
+AuctionHouseBot.Buyer.Baseprice.White = 1
+AuctionHouseBot.Buyer.Baseprice.Green = 1
+AuctionHouseBot.Buyer.Baseprice.Blue = 1
+AuctionHouseBot.Buyer.Baseprice.Purple = 1
+AuctionHouseBot.Buyer.Baseprice.Orange = 1
+AuctionHouseBot.Buyer.Baseprice.Yellow = 1
 
 #
 #    AuctionHouseBot.Buyer.ChanceMultiplier.QUALITY

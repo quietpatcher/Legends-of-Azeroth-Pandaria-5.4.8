@@ -22,8 +22,10 @@ public:
 
     bool IsActive() override;
 
-private:
-    bool IsPointInAreaTriggerZone(AreaTriggerEntry const* atEntry, uint32 mapid, float x, float y, float z,
+    // how far from the trigger a bot may stand to take the last step into it
+    static constexpr float LAST_STEP = 3.0f;
+
+    static bool IsPointInAreaTriggerZone(AreaTriggerEntry const* atEntry, uint32 mapid, float x, float y, float z,
                                   float delta);
 };
 

@@ -1,0 +1,9 @@
+# Guild recruiters: copy this key to worldserver.conf to change it.
+#
+#    GuildRecruiter.Enable
+#        Description: Recruiters where the starting zones end offer guilds of your choice to new players.
+#                     Load both SQL files of the module first and add your guilds to guild_recruiter_guild.
+#        Default:     0 - (Disabled, the tables are not read)
+#                     1 - (Enabled)
+
+GuildRecruiter.Enable = 0

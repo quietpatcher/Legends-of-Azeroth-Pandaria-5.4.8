@@ -32,6 +32,7 @@
 #define _BOTLIFE_H
 
 #include "Define.h"
+#include "DBCEnums.h"
 #include "ObjectGuid.h"
 #include "BotLifeInfo.h"
 
@@ -581,6 +582,15 @@ private:
     // Blackrock Depths, Tomb of the Seven: true while the lead walks to Doom'rel, waits for the group or starts the event
     bool BrdTombTick(PlayerbotAI* botAI, BotLifeInfo& t, uint32 now, bool nothingReachable);
     bool BrdBarTick(PlayerbotAI* botAI, BotLifeInfo& t, uint32 now, bool nothingReachable);
+    // true while the lead walks to an NPC that opens a door once a boss is down (Old Ironbark, Dire Maul)
+    bool DoorNpcTick(PlayerbotAI* botAI, BotLifeInfo& t, uint32 now);
+    bool BossObjectTick(PlayerbotAI* botAI, BotLifeInfo& t, uint32 now);
+    bool ShelledGroundTick(Player* bot, BotLifeInfo& t, uint32 now);
+    bool IsBossSpawn(uint32 mapId, uint32 spawnId) const;
+    // true while the lead waits at an altar for the boss it summons (Uldaman)
+    bool AltarBossTick(BotLifeInfo& t, Player* bot, uint32 now);
+    // true while the lead walks to, or holds at, a scripted stretch on the way to the next boss (Shado-Pan Monastery)
+    bool AdvanceTick(PlayerbotAI* botAI, BotLifeInfo& t, uint32 now);
     // The Black Morass: true while the event keeps the lead busy with the rifts
     bool BlackMorassTick(PlayerbotAI* botAI, BotLifeInfo& t, uint32 now, uint32 tickDelta);
     // The Blood Furnace after The Maker: true while the lead walks to the lever of Broggok, waits for the group or uses it
@@ -591,6 +601,7 @@ private:
     bool WalkBackToLever(Player* bot, BotLifeInfo& t, Player* realPlayer, uint32 now);
     void FormInstanceParties(uint32 now, bool raid);
     bool DungeonLeaderUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 now);   // map thread
+    void HoldDungeonClocks(Player* bot, BotLifeInfo& t, uint32 now);   // every update in which the player keeps the lead from going on
     Creature* SpawnCreature(Map* map, uint32 spawnId) const;
     // MoP event kill-gate (Stormstout Brewery and the like) - nearest living gate mob while the boss stays sealed
     BotLifeInstanceSpawn const* PickKillGate(Player* bot, BotLifeInfo const& t, Map* map, std::vector<BotLifeInstanceSpawn> const& spawns, uint32 now, Creature*& creature);
@@ -877,6 +888,11 @@ private:
     bool _dailyQuests = true;              // daily quests are quests too
     bool _skipQuests = true;               // a quest a bot cannot do counts as done so that its chain goes on
     bool _heroicDungeons = true;           // heroic dungeons in the rotation of the bot parties
+    // the heroics are always loaded: the dungeon finder needs their spawns and bosses, also with HeroicDungeons = 0
+    bool HeroicAllowed(BotLifeDungeon const& d) const
+    {
+        return d.raid || d.difficulty != DUNGEON_DIFFICULTY_HEROIC || _heroicDungeons;
+    }
     uint32 _craftsPerVisit = 4;
     std::unordered_map<uint32, std::pair<uint32, uint32>> _guildDepositRate;   // guild -> (window start ms, deposits)
     std::unordered_map<uint16, std::vector<std::pair<uint32, uint16>>> _craftRecipes;   // skill -> (craft spell, required skill), from npc_trainer

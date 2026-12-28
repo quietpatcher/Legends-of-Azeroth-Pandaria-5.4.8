@@ -91,7 +91,8 @@ BotLife.RelocateForLevel = 0
 BotLife.UseMoveFarTo = 0
 
 # The quest engine of BotLife for the bots in one level band: take quests, work on them, hand them in and loot
-# their own kills. Off: questing stays with the playerbots engine.
+# their own kills. Off: questing stays with the playerbots engine. QuestMaxLevel above 10 is experimental: the bots finish many more
+# quests, but they also die much more often.
 BotLife.Quests = 0
 BotLife.QuestMinLevel = 1
 BotLife.QuestMaxLevel = 10

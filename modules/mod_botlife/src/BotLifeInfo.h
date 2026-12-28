@@ -252,12 +252,19 @@ struct BotLifeInfo
     std::set<uint32> eventFarVisited;  // far event NPCs the leader already walked up to this run
     ObjectGuid escortNpc;              // event NPC we started and now stay with (escort)
     uint32 escortUntil = 0;
+    uint32 altarBossAt = 0;            // last click on an altar that summons a boss (ms, game time), 0: not waiting
+    uint32 altarBossClicks = 0;        // clicks of this visit
+    uint32 altarBossVisits = 0;        // visits this run, more than one after a wipe
+    uint32 altarBossKey = 0;           // the altar in gossipUsed
+    uint32 doorNpcCheck = 0;           // next look for a path to an NPC that opens a door
     uint32 nextGossipTry = 0;
     uint32 gossipApproachKey = 0;      // the event NPC / object the bot walks up to, since when
     uint32 gossipApproachSince = 0;
     uint32 gossipApproachTick = 0;     // last tick of that approach
     std::map<uint32, uint32> gossipEmpty;   // event NPCs with nothing to say yet -> bosses down then
     uint32 nextGearCheck = 0;          // next EquipBagUpgrades
+    ObjectGuid invitedBy;              // the player whose group invitation waits for an answer
+    uint32 invitedUntil = 0;           // ms: until then the engine gets the updates to answer it
     // BotLifeMgr::MaintenanceTick runs for every random bot (also a minimal one) once a minute;
     // gearBandChecked is the level band (level / 10) whose gear check (EnsureGear) completed, 255 = never
     uint32 nextMaintenance = 0;
@@ -339,6 +346,7 @@ struct BotLifeInfo
     uint32 dungeonTargetActive = 0;  // ms spent on the current target while not waiting for the group
     uint32 dungeonLastTick = 0;
     uint32 dungeonEngageSince = 0;
+    uint32 dungeonPausedAt = 0;      // last update in which the player kept the lead from going on ("stay", passive)
     std::set<uint32> dungeonSkip;
     std::set<uint32> dungeonNoPathSkip;   // (nopath) the ids in dungeonSkip that were skipped as "no path" only: given back after a wipe
     bool dungeonDone = false;
@@ -349,6 +357,7 @@ struct BotLifeInfo
     std::pair<uint32, uint32> noKill{0, 0};       // dungeon leader fighting without a kill: (kills seen, since)
     uint32 rezWaitSince = 0;                       // the lead waits for a dead real player to be resurrected
     uint32 nextRezOrder = 0;                       // next walk/cast order of a healer to a dead real player
+    uint8 rezFails = 0;                            // casts in a row that did not start
     bool rezWalk = false;                          // the healer is on its way to him: its ticks stay with the walk
     uint32 doorBlockedSince = 0;                   // every target of the lead lies behind a closed door
     // the open door the lead walks to first because the path to doorDetourTX/TY runs through a held door
@@ -412,6 +421,13 @@ struct BotLifeInfo
     uint32 shoreCheckAt = 0;
     uint32 noWaySince = 0;                // the walk to the destination has had no first step since
     uint32 noWayAt = 0;                   // and last had none at
+    float stuckX = 0.0f, stuckY = 0.0f;   // where the lead gave up its last targets as unreachable, and how many in a row there
+    uint8 stuckSkips = 0;
+    std::unordered_set<uint32> bossLater; // bosses out of reach with the hops used up: put off once, the trash on the way goes first
+    uint32 altarRoundAt = 0;              // the last extra round for an altar that was not used
+    uint32 shelterSince = 0, shelterTick = 0, shelterTrips = 0;   // the lead's walks off shelled ground
+    uint32 bossObjectTick = 0;            // the lead stood next to an object of the last boss
+    uint32 shelledDeaths = 0;             // deaths of the party on shelled ground in this run
     uint8 shoreReturns = 0;               // times this run the party was brought back to that point
     uint32 shoreTarget = 0;               // dungeon target at the last of them
     uint8 meshRescues = 0;                // times this run the lead was brought to the group or the entrance instead
@@ -486,6 +502,14 @@ struct BotLifeInfo
         shoreCheckAt = 0;
         noWaySince = 0;
         noWayAt = 0;
+        stuckSkips = 0;
+        bossLater.clear();
+        altarRoundAt = 0;
+        shelterSince = 0;
+        shelterTick = 0;
+        shelterTrips = 0;
+        bossObjectTick = 0;
+        shelledDeaths = 0;
         shoreReturns = 0;
         shoreTarget = 0;
         cutOffCheckAt = 0;
@@ -501,6 +525,11 @@ struct BotLifeInfo
         gossipApproachTick = 0;
         eventFarVisited.clear();
         nextGossipTry = 0;
+        doorNpcCheck = 0;
+        altarBossAt = 0;
+        altarBossClicks = 0;
+        altarBossVisits = 0;
+        altarBossKey = 0;
         escortNpc.Clear();
         escortUntil = 0;
     }

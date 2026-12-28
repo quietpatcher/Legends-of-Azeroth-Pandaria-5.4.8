@@ -792,7 +792,7 @@ void Battleground::ProcessLeave(uint32 diff)
     // *********************************************************
     // remove all players from battleground after 2 minutes
     SetRemainingTime(GetRemainingTime() - diff);
-    if (GetRemainingTime() <= 0)
+    if (m_EndTime <= 0)     // GetRemainingTime() is unsigned: below zero it is a very large number and nobody was ever sent out
     {
         SetRemainingTime(0);
         BattlegroundPlayerMap::iterator itr, next;

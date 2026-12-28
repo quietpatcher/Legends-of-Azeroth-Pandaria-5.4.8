@@ -19,7 +19,8 @@ public:
     void InitTriggers(std::vector<TriggerNode*>& triggers) override;
     std::string const getName() override { return "cat"; }
     NextAction** getDefaultActions() override;
-    uint32 GetType() const override { return STRATEGY_TYPE_COMBAT | STRATEGY_TYPE_MELEE; }
+    // Beyond AC: without the type a cat was no damage dealer (PlayerBotSpec::IsDps) and "max dps" did nothing
+    uint32 GetType() const override { return STRATEGY_TYPE_COMBAT | STRATEGY_TYPE_DPS | STRATEGY_TYPE_MELEE; }
 };
 
 class CatAoeDruidStrategy : public CombatStrategy

@@ -61,6 +61,12 @@ public:
      */
     void RemoveExpired();
 
+    /**
+     * @brief Tells whether an action that this chat command asked for is still waiting
+     * @param command The full text of the command; the event of its action carries the leading words as its source
+     */
+    bool HasChatCommand(std::string const& command) const;
+
 private:
     /**
      * @brief Updates existing basket with new relevance and cleans up new basket

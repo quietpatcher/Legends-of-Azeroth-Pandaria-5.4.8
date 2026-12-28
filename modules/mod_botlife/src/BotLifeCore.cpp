@@ -531,6 +531,10 @@ bool BotLifeMgr::UpdateBot(PlayerbotAI* botAI, uint32 /*elapsed*/)
             return false;
         if (LfgQueueHold(bot, t))
             return true;
+        // An order of the player waits: this update is for the engine. Otherwise a long walk or a wait of the lead let the order expire.
+        // lfgMaster is only set in a dungeon finder group with a player; the state of the run stays as it is.
+        if (t.lfgMaster && BotLifeOrderWaits(botAI))
+            return false;
         bool lfgSteered = false;
         if (LfgMemberUpdate(botAI, t, now, lfgSteered))
             return lfgSteered;
@@ -614,6 +618,27 @@ bool BotLifeMgr::UpdateBot(PlayerbotAI* botAI, uint32 /*elapsed*/)
     if (instanceParty)   // outside while the party is inside: the world thread brings the leader back
         return bot->GetMap()->IsDungeon() && DungeonLeaderUpdate(botAI, t, now);
 
+    // A player whispers to a bot that lives its own life ("invite", "who"): this update is for the engine, the state stays. A bot on its way
+    // to a quest or at work in town never carried out such an order, it expired after half a minute.
+    if (BotLifeWhisperWaits(botAI))
+        return false;
+    // The same for an invitation to the group of a player: the engine answers it. For a minute: an invitation the engine does not answer stays,
+    // the inviter may be gone.
+    if (Group* invitation = bot->GetGroupInvite())
+    {
+        if (t.invitedBy != invitation->GetLeaderGUID())
+        {
+            t.invitedBy = invitation->GetLeaderGUID();
+            t.invitedUntil = now + MINUTE * IN_MILLISECONDS;
+        }
+        if (now < t.invitedUntil)
+            if (Player* inviter = ObjectAccessor::FindPlayer(t.invitedBy))
+                if (inviter->GetSession() && !inviter->GetSession()->IsBot())
+                    return false;
+    }
+    else
+        t.invitedBy.Clear();
+
     if (now >= t.nextGearCheck && !bot->IsInCombat())
     {
         t.nextGearCheck = now + 60000;
@@ -680,6 +705,13 @@ bool BotLifeMgr::QuestBand(Player* bot) const
 // low on health or mana: sit and regenerate, about as fast as food and drink of the level do
 bool BotLifeMgr::DoRest(Player* bot, BotLifeInfo& t, uint32 now)
 {
+    if (BotLifeShelledGround(bot->GetMapId(), bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ()))
+    {
+        if (t.resting && bot->IsSitState())
+            bot->SetStandState(UNIT_STAND_STATE_STAND);
+        t.resting = false;
+        return false;
+    }
     bool const usesMana = bot->GetPowerType() == POWER_MANA && bot->GetMaxPower(POWER_MANA) > 0;
     auto manaPct = [bot]() { return 100.0f * bot->GetPower(POWER_MANA) / bot->GetMaxPower(POWER_MANA); };
     if (!t.resting)

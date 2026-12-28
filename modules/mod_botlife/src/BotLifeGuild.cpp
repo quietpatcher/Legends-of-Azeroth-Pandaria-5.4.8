@@ -319,7 +319,7 @@ void BotLifeMgr::LoadBotGuilds()
             if (guild && guild->GetName() == name)
                 own[guildId] = name;
             else
-                PlayerbotsDatabase.Execute(BL_SQL("DELETE FROM botlife_guild WHERE guildid = {}", guildId));
+                BotLifeExecute(BL_SQL("DELETE FROM botlife_guild WHERE guildid = {}", guildId));
         } while (result->NextRow());
     std::unique_lock<std::shared_mutex> guard(_ownGuildLock);
     _ownGuilds = std::move(own);
@@ -333,7 +333,7 @@ void BotLifeMgr::AddBotGuild(Guild* guild)
     }
     std::string name = guild->GetName();
     PlayerbotsDatabase.EscapeString(name);
-    PlayerbotsDatabase.Execute(BL_SQL("REPLACE INTO botlife_guild (guildid, name) VALUES ({}, '{}')", guild->GetId(), name));
+    BotLifeExecute(BL_SQL("REPLACE INTO botlife_guild (guildid, name) VALUES ({}, '{}')", guild->GetId(), name));
 }
 
 bool BotLifeMgr::IsBotGuild(Guild const* guild) const

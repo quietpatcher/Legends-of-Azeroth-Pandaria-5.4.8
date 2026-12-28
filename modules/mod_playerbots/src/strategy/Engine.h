@@ -78,6 +78,8 @@ public:
     std::string const ListStrategies();
     std::vector<std::string> GetStrategies();
     bool ContainsStrategy(StrategyType type);
+    // true while an action of this chat command waits in the queue (PlayerbotAI::HandleCommands)
+    bool HasChatCommand(std::string const& command) const { return queue.HasChatCommand(command); }
     void ChangeStrategy(std::string const names);
     std::string const GetLastAction() { return lastAction; }
 

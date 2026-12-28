@@ -37,6 +37,9 @@
 #include "Spell.h"
 #include "SpellMgr.h"
 
+// RandomPlayerbotMgr.cpp: opens the way off a racial start map and to the Isle of Thunder
+void PlayerbotPrepareFarTeleport(Player* bot, uint32 destMapId);
+
 bool UseMeetingStoneAction::Execute(Event event)
 {
     Player* master = GetMaster();
@@ -265,6 +268,11 @@ bool SummonAction::Teleport(Player* summoner, Player* player, bool preserveAuras
 
                 if (!preserveAuras)
                     player->RemoveAurasWithInterruptFlags(AURA_INTERRUPT_FLAG_CHANGE_MAP); // 5.4.8: CHANGE_MAP covers "leaving map/getting teleported"
+                // As at the login of a called bot (PlayerbotMgr.cpp): a goblin or worgen bot can only leave its start map after the last
+                // quest there. Never for a player who is brought to the bot.
+                if (player == bot && player->GetMapId() != mapId &&
+                    sPlayerbotAIConfig->IsInRandomAccountList(player->GetSession()->GetAccountId()))
+                    PlayerbotPrepareFarTeleport(player, mapId);
                 player->TeleportTo(mapId, x, y, z, 0);
                 if (player->GetPet())
                     player->GetPet()->NearTeleportTo(x, y, z, player->GetOrientation());

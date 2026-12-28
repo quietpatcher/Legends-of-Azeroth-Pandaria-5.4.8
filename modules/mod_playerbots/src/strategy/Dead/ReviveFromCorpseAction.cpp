@@ -53,6 +53,7 @@ bool ReviveFromCorpseAction::Execute(Event event)
     if (opcode == CMSG_SPIRIT_HEALER_ACTIVATE && !botAI->HasStrategy("follow", BOT_STATE_NON_COMBAT))
     {
         botAI->TellMasterNoFacing("Welcome back!");
+        botAI->EndStayOrder();   // or "stay" is left in the combat set, and the bot does not walk to its target
         botAI->ChangeStrategy("+follow,-stay", BOT_STATE_NON_COMBAT);
         return true;
     }
@@ -62,9 +63,12 @@ bool ReviveFromCorpseAction::Execute(Event event)
         if (sServerFacade->IsDistanceLessThan(AI_VALUE2(float, "distance", "master target"),
             sPlayerbotAIConfig->farDistance))
         {
-            if (!botAI->HasStrategy("follow", BOT_STATE_NON_COMBAT))
+            // "stay" in the combat set as well is an order of the master, not the wait after a release: a resurrection does not end it
+            bool const ordered = opcode == CMSG_RESURRECT_RESPONSE && botAI->HasStrategy("stay", BOT_STATE_COMBAT);
+            if (!ordered && !botAI->HasStrategy("follow", BOT_STATE_NON_COMBAT))
             {
                 botAI->TellMasterNoFacing("Welcome back!");
+                botAI->EndStayOrder();   // or "stay" is left in the combat set, and the bot does not walk to its target
                 botAI->ChangeStrategy("+follow,-stay", BOT_STATE_NON_COMBAT);
                 return true;
             }
@@ -124,10 +128,38 @@ bool ReviveFromCorpseAction::Execute(Event event)
     return true;
 }
 
+// The ghost of a bot that died in a dungeon stands at a graveyard outside. Player::GetCorpse only looks on the map of the
+// ghost, so the corpse was never found and the bot stayed outside until the player typed "summon". Once the player it
+// follows is back inside and alive, the bot goes in as well: to the entrance, where the core resurrects a ghost that
+// enters the dungeon its corpse is in (MovementHandler.cpp).
+static AreaTriggerStruct const* DungeonOfCorpse(Player* bot, Player* master)
+{
+    if (!master || master == bot || GET_PLAYERBOT_AI(master) || !master->IsInWorld() || !master->IsAlive() || !bot->HasPlayerFlag(PLAYER_FLAGS_GHOST)
+        || !bot->HasCorpse())
+        return nullptr;
+
+    uint32 const mapId = bot->GetCorpseLocation().GetMapId();
+    MapEntry const* map = sMapStore.LookupEntry(mapId);
+    if (!map || !map->IsDungeon() || bot->GetMapId() == mapId || master->GetMapId() != mapId)
+        return nullptr;
+
+    return sObjectMgr->GetMapEntranceTrigger(mapId);
+}
+
 bool FindCorpseAction::Execute(Event event)
 {
     if (bot->InBattleground())
         return false;
+
+    if (AreaTriggerStruct const* in = DungeonOfCorpse(bot, botAI->GetGroupMaster()))
+    {
+        if (bot->IsBeingTeleported())
+            return true;
+
+        bot->GetMotionMaster()->Clear();
+        bot->StopMoving();
+        return bot->TeleportTo(in->target_mapId, in->target_X, in->target_Y, in->target_Z, in->target_Orientation);
+    }
 
     Player* master = botAI->GetGroupMaster();
     Corpse* corpse = bot->GetCorpse();
@@ -246,7 +278,7 @@ bool FindCorpseAction::isUseful()
     if (bot->InBattleground())
         return false;
 
-    return bot->GetCorpse();
+    return bot->GetCorpse() || DungeonOfCorpse(bot, botAI->GetGroupMaster());
 }
 
 static bool InGroupWithRealPlayer(Player* bot)

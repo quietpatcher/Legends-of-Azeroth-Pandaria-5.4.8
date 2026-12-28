@@ -8,6 +8,7 @@
 #define PLAYERBOTS_TRAVELNODE_H
 
 #include "TravelMgr.h"
+#include <mutex>
 #include <shared_mutex>
 
 // THEORY
@@ -610,10 +611,21 @@ public:
     void InitTaxiGraph();
     std::vector<uint32> FindTaxiPath(uint32 fromNode, uint32 toNode);
 
+    // The bot's own node for a teleport spell (0: its position), null until the caller makes it. Route searches of bots on different maps run
+    // at the same time under a shared m_nMapMtx, so adding a bot has its own mutex; nothing else is locked while it is held.
+    // The reference stays valid without it: nothing is erased, and only the thread that updates the bot asks for its nodes.
+    TravelNode*& teleportNode(ObjectGuid guid, uint32 spellId)
+    {
+        std::lock_guard<std::mutex> guard(m_teleportNodesMtx);
+        return teleportNodes[guid][spellId];
+    }
+
     std::shared_timed_mutex m_nMapMtx;
-    std::unordered_map<ObjectGuid, std::unordered_map<uint32, TravelNode*>> teleportNodes;
 
 private:
+    std::mutex m_teleportNodesMtx;
+    std::unordered_map<ObjectGuid, std::unordered_map<uint32, TravelNode*>> teleportNodes;
+
     TravelNodeMap() = default;
     ~TravelNodeMap() = default;
 

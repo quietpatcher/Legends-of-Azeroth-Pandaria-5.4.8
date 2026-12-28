@@ -21,7 +21,7 @@
 // Includes list
 void AddSC_mod_botlife();
 void AddSC_mod_botlife_report();
-void AddSC_mod_exemple();
+void AddSC_mod_guild_recruiter();
 void AddSC_mod_playerbots();
 
 
@@ -33,7 +33,7 @@ void AddModulesScripts()
     // Modules
         AddSC_mod_botlife();
     AddSC_mod_botlife_report();
-    AddSC_mod_exemple();
+    AddSC_mod_guild_recruiter();
     AddSC_mod_playerbots();
 
 }

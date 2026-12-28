@@ -31,7 +31,7 @@ bool WithinAreaTrigger::IsActive()
         return false;
 
     return IsPointInAreaTriggerZone(at, bot->GetMapId(), bot->GetPositionX(), bot->GetPositionY(),
-                                    bot->GetPositionZ(), 0.5f);
+                                    bot->GetPositionZ(), LAST_STEP);   // the ground mesh can end just in front of a portal; AreaTriggerAction takes the last step
 }
 
 bool WithinAreaTrigger::IsPointInAreaTriggerZone(AreaTriggerEntry const* atEntry, uint32 mapid, float x, float y,

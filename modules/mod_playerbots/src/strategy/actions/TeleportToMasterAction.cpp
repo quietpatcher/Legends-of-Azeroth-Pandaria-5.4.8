@@ -18,6 +18,9 @@
 #include "VMapManager2.h"
 #include "World.h"
 
+// RandomPlayerbotMgr.cpp: opens the way off a racial start map and to the Isle of Thunder
+void PlayerbotPrepareFarTeleport(Player* bot, uint32 destMapId);
+
 namespace
 {
     // Wait before the automatic follow tries a refused destination again, so that a bot that could not enter
@@ -327,6 +330,10 @@ bool TeleportToMasterAction::Teleport(Player* master)
     bool const otherInstance = sameMap && bot->GetInstanceId() != instanceId;
     if (otherInstance)
         bot->SetForcedTeleportFar(true);
+
+    // As at the login of a called bot (PlayerbotMgr.cpp): a goblin or worgen bot can only leave its start map after the last quest there
+    if (!sameMap && sPlayerbotAIConfig->IsInRandomAccountList(bot->GetSession()->GetAccountId()))
+        PlayerbotPrepareFarTeleport(bot, mapId);
 
     bool const teleported = bot->TeleportTo(mapId, x, y, masterZ, orientation);
 

@@ -38,6 +38,10 @@ bool AttackMyTargetAction::Execute(Event event)
     if (!master)
         return false;
 
+    // an order out of the chat: the player hears why it is refused
+    if (event.getOwner())
+        MakeVerbose();
+
     ObjectGuid guid = master->GetTarget();
     if (!guid)
     {

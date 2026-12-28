@@ -20,6 +20,10 @@ PassiveMultiplier::PassiveMultiplier(PlayerbotAI* botAI) : Multiplier(botAI, "pa
         allowedActions.push_back("reset botAI");
         allowedActions.push_back("check mount state");
         allowedActions.push_back("lfg");  // #843: AC Bot/Engine/PassiveMultiplier.cpp:21
+        // Beyond AC: the ways out of the group. Without them a passive bot stayed in the group of a player who had left.
+        allowedActions.push_back("leave");
+        allowedActions.push_back("uninvite");
+        allowedActions.push_back("party command");
     }
 
     if (allowedParts.empty())

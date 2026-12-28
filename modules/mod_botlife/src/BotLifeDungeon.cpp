@@ -81,6 +81,7 @@ namespace
 {
     constexpr uint32 DUNGEON_TARGET_TIMEOUT = 120000;     // walking to one spawn
     constexpr uint32 DUNGEON_TARGET_WALLCLOCK = 180000;   // trash target still far away this long after the pick
+    constexpr uint32 ESCORT_LIMIT = 25 * MINUTE * IN_MILLISECONDS;   // the lead stays with an event NPC this long
     constexpr uint32 DUNGEON_FINAL_FIRST = 480000;        // no further boss this long: the last boss goes first
     constexpr uint32 DUNGEON_ENGAGE_TIMEOUT = 20000;      // near a target without getting into combat
 
@@ -151,9 +152,98 @@ namespace
         { 599, 27978, 28070, 2 },   // Halls of Stone: Sjonnir the Ironshaper <- Brann Bronzebeard (DATA_BRANN_EVENT)
     };
 
+    // An NPC that opens a door on request once a boss is down (Dire Maul: Old Ironbark opens the Conservatory Door to Alzzin after
+    // Zevrim Thornhoof). Left to TryEventGossip he would only be asked when nothing at all is left to fight.
+    struct BotLifeDoorNpc { uint32 mapId; uint32 npcEntry; uint32 afterBossEntry; };
+    static const BotLifeDoorNpc s_doorNpcs[] =
+    {
+        { 429, 11491, 11490 },
+    };
+
+    // A boss that only comes into play once a player has used an event object. data: the instance data that reads DONE after
+    // that; after: an encounter that has to be done too (-1: none). Gate of the Setting Sun: Commander Ri'mok stays invisible until
+    // the Signal Flame is lit, and Raigonn comes after him.
+    struct BotLifeDataGatedBoss { uint32 mapId; uint32 bossEntry; uint32 data; int32 after; };
+    static const BotLifeDataGatedBoss s_dataGatedBosses[] =
+    {
+        { 962, 56636, 6, -1 },   // Commander Ri'mok <- DATA_BRASIER_CLICKED
+        { 962, 56877, 6, 2 },    // Raigonn <- DATA_BRASIER_CLICKED, DATA_RIMOK
+    };
+
+    // A place the lead has to go to by itself, because no target leads there: once encounter 'after' is done, until the instance
+    // data reads DONE. trigger: the area trigger there that starts a scripted stretch; it is set off again after a wipe, and the
+    // lead holds the point while the stretch runs. Without a trigger the lead uses the event object next to the point.
+    // setDown: without a full path, and with no real player in the instance, the party is set down there (three times per run at most).
+    // holdBoss: the boss that comes into play a few seconds after the data reads DONE; the lead waits for him (0: none).
+    struct BotLifeAdvancePoint { uint32 mapId; uint32 after; uint32 data; float x, y, z; uint32 trigger; bool setDown; uint32 holdBoss; };
+    static const BotLifeAdvancePoint s_advancePoints[] =
+    {
+        // Shado-Pan Monastery: DATA_GU_CLOUDSTRIKE, DATA_SNOWDRIFT_STATE; the gauntlet in front of Master Snowdrift
+        { 959, 0, 4, 3659.0f, 3015.0f, 805.0f, 7088, false, 56541 },
+        // Gate of the Setting Sun: DATA_GADOK, DATA_BRASIER_CLICKED; where the Signal Flame itself puts the party
+        { 962, 1, 6, 1370.0f, 2283.6f, 402.328f, 0, true, 0 },
+    };
+
+    // An event object that lies behind another one: no walk to it before the other was used. Uldaman: the Altar of Archaedas is 25
+    // yards under the Altar of The Keepers, which opens the way down; a lead that took the lower one first gave it up at the shut door.
+    struct BotLifeObjectOrder { uint32 mapId; uint32 object; uint32 after; };
+    static const BotLifeObjectOrder s_objectOrder[] =
+    {
+        { 70, 133234, 130511 },
+    };
+
+    // A ritual altar that summons a boss next to it, asleep at first (Uldaman: the Altar of Archaedas). The first click can come too
+    // early to wake him, he only stands there after it: the lead stays, and clicks again while he sleeps.
+    struct BotLifeAltarBoss { uint32 mapId; uint32 altar; uint32 boss; };
+    static const BotLifeAltarBoss s_altarBosses[] =
+    {
+        { 70, 133234, 2748 },
+    };
+    static constexpr uint32 ALTAR_BOSS_WAIT = 15000;     // the wake-up takes four seconds
+    static constexpr uint32 ALTAR_BOSS_CLICKS = 3;
+
+    // Trash kills since the last boss after which the bosses go first: 40, fewer for a dungeon whose runs hit the time limit on
+    // trash (Gnomeregan: cleared runs took 43 to 49 of the 50 minutes, the others ended one or two bosses short).
+    struct BotLifeBossFirst { uint32 mapId; uint32 kills; };
+    static const BotLifeBossFirst s_bossFirst[] =
+    {
+        { 90, 15 },
+        { 959, 10 },   // Shado-Pan Monastery: the lead turned back to far trash with Master Snowdrift in reach
+    };
+
+    uint32 BossFirstKills(uint32 mapId)
+    {
+        if (BotLifeBossesByHop(mapId))
+            return 0;
+        if (uint32 const kills = BotLifeBossFirstKills(mapId))
+            return kills;
+        for (BotLifeBossFirst const& b : s_bossFirst)
+            if (b.mapId == mapId)
+                return b.kills;
+        return 40;
+    }
+
+    // the bosses go before the trash: enough kills since the last boss, or a stretch of s_advancePoints that opened one is done
+    bool BossesFirst(uint32 mapId, BotLifeInfo const& t)
+    {
+        if (t.dungeonKills >= t.dungeonBossKills + BossFirstKills(mapId))
+            return true;
+        for (std::size_t i = 0; i < std::size(s_advancePoints); ++i)
+            if (s_advancePoints[i].mapId == mapId && s_advancePoints[i].holdBoss && t.gossipEmpty.count(0x60004000u | uint32(i)))
+                return true;
+        return false;
+    }
+
     // the boss waits for an event NPC of this run that has not been talked to yet and whose event is not done
     bool BossWaitsForEvent(Player* bot, BotLifeInfo const& t, uint32 bossEntry)
     {
+        for (BotLifeDataGatedBoss const& g : s_dataGatedBosses)
+        {
+            if (g.mapId != bot->GetMapId() || g.bossEntry != bossEntry)
+                continue;
+            InstanceScript* instance = bot->GetInstanceScript();
+            return instance && (instance->GetData(g.data) != DONE || (g.after >= 0 && instance->GetBossState(g.after) != DONE));
+        }
         for (BotLifeEventGatedBoss const& g : s_eventGatedBosses)
         {
             if (g.mapId != bot->GetMapId() || g.bossEntry != bossEntry)
@@ -445,6 +535,14 @@ bool BotLifeFinalBossDown(Player* leader, uint32 dungeonId)
     return false;
 }
 
+// The last boss is one that an altar summons (Archaedas), and he is not dead: with every spawned boss down the run is not done
+bool BotLifeAltarBossLeft(Player* leader, uint32 dungeonId)
+{
+    auto const fb = s_finalBoss.find(dungeonId);
+    return fb != s_finalBoss.end() && std::any_of(std::begin(s_altarBosses), std::end(s_altarBosses),
+        [&](BotLifeAltarBoss const& a) { return a.boss == fb->second; }) && !BotLifeFinalBossDown(leader, dungeonId);
+}
+
 // the dungeon finder entry has a known last encounter (read-only after LoadDungeons)
 bool BotLifeHasFinalBoss(uint32 dungeonId)
 {
@@ -699,7 +797,7 @@ void BotLifeMgr::LoadDungeons()
         // the heroic version is a dungeon of its own in the rotation, for
         // the levels the dungeon finder gives it (the level cap of its expansion)
         bool const heroic = !raid && dbc->DifficultyID == DUNGEON_DIFFICULTY_HEROIC;
-        if (!raid && dbc->DifficultyID != DUNGEON_DIFFICULTY_NORMAL && !(heroic && _heroicDungeons))
+        if (!raid && dbc->DifficultyID != DUNGEON_DIFFICULTY_NORMAL && !heroic)
             continue;
         if (raid && dbc->DifficultyID != RAID_DIFFICULTY_10MAN_NORMAL && dbc->DifficultyID != RAID_DIFFICULTY_40MAN)
             continue;
@@ -1081,7 +1179,7 @@ void BotLifeMgr::MarkBadDungeon(BotLifeDungeon const& d, char const* reason)
     _badDungeons[d.id] = BadDungeonUntil(d.id, marked);
     std::string name = d.name;
     PlayerbotsDatabase.EscapeString(name);
-    PlayerbotsDatabase.Execute(BL_SQL("REPLACE INTO botlife_bad_dungeon (id, name, reason, ts) VALUES ({}, '{}', '{}', {})",
+    BotLifeExecute(BL_SQL("REPLACE INTO botlife_bad_dungeon (id, name, reason, ts) VALUES ({}, '{}', '{}', {})",
         d.id, name, reason, marked));
 }
 
@@ -1132,7 +1230,7 @@ void BotLifeMgr::FormInstanceParties(uint32 now, bool raid)
         {
             std::vector<uint32> wantedDungeons;
             for (uint32 i = 0; i < _dungeons.size(); ++i)
-                if (_dungeons[i].raid == raid && _dungeonFocus.count(_dungeons[i].id))
+                if (_dungeons[i].raid == raid && _dungeonFocus.count(_dungeons[i].id) && HeroicAllowed(_dungeons[i]))
                     wantedDungeons.push_back(i);
             // try every focus dungeon in random order, not one random pick: with three dungeons under repair
             // and tanks of the right level for only one of them, two of three attempts silently fell back to a normal party
@@ -1237,7 +1335,7 @@ void BotLifeMgr::FormInstanceParties(uint32 now, bool raid)
         for (uint32 i = 0; i < _dungeons.size(); ++i)
         {
             BotLifeDungeon const& d = _dungeons[i];
-            if (d.raid != raid || IsBadDungeon(d.id) || !FactionFits(d.faction, leader) || !HasEntryQuest(d, leader))
+            if (d.raid != raid || !HeroicAllowed(d) || IsBadDungeon(d.id) || !FactionFits(d.faction, leader) || !HasEntryQuest(d, leader))
                 continue;
             auto rec = _dungeonRecord.find(d.id);
             if (rec != _dungeonRecord.end() && rec->second.first >= 3 && !rec->second.second)
@@ -1467,6 +1565,15 @@ bool BotLifeMgr::DungeonTargetValid(Player* bot, BotLifeInfo const& t, BotLifeIn
     // trash far above the party (mis-levelled decoration/trigger spawns, e.g. Scarlet Halls "Books" lvl 86) is never a pull target
     if (!s.boss && creature->GetLevel() > bot->GetLevel() + 10)
         return false;
+    // Trash that hovers high over the ground is no pull target either, until it comes down: a path to it ends below it, and the lead
+    // stood there. Gate of the Setting Sun: the Krik'thik Bombardiers, 40 yards over the ground that they shell.
+    if (!s.boss && creature->CanFly() && !creature->IsInWater())
+    {
+        float const ground = bot->GetMap()->GetHeight(creature->GetPhaseMask(), creature->GetPositionX(), creature->GetPositionY(),
+            creature->GetPositionZ(), true, 100.0f);
+        if (ground > INVALID_HEIGHT && creature->GetPositionZ() - ground > 15.0f)
+            return false;
+    }
     // far away spawns are out of sight: only the faction / flags matter here, not visibility
     return bot->IsValidAttackTarget(creature, nullptr, nullptr, true);
 }
@@ -1883,9 +1990,20 @@ uint32 BotLifeMgr::OpenDoorsNear(Player* bot, float range)
     return opened;
 }
 
+// one more target in a row that the lead could not reach from this spot
+static void CountStuck(Player const* bot, BotLifeInfo& t)
+{
+    bool const same = t.stuckSkips && bot->GetExactDist2d(t.stuckX, t.stuckY) < 5.0f;
+    t.stuckSkips = same ? std::min<uint32>(t.stuckSkips + 1, 200) : 1;
+    t.stuckX = bot->GetPositionX();
+    t.stuckY = bot->GetPositionY();
+}
+
 void BotLifeMgr::SkipDungeonTarget(Player* bot, BotLifeInfo& t, char const* reason)
 {
     ++t.dungeonSkipWhy[reason];
+    if (!std::strcmp(reason, "unreachable"))
+        CountStuck(bot, t);
     bool boss = false;
     auto spawnsIt = _instanceSpawns.find(bot->GetMapId());
     if (spawnsIt != _instanceSpawns.end())
@@ -1914,6 +2032,14 @@ void BotLifeMgr::SkipDungeonTarget(Player* bot, BotLifeInfo& t, char const* reas
         else
             t.dungeonNoPathSkip.erase(t.dungeonTarget);
     }
+}
+
+bool BotLifeMgr::IsBossSpawn(uint32 mapId, uint32 spawnId) const
+{
+    auto const it = _instanceSpawns.find(mapId);
+    if (!spawnId || it == _instanceSpawns.end())
+        return false;
+    return std::any_of(it->second.begin(), it->second.end(), [spawnId](BotLifeInstanceSpawn const& s) { return s.boss && s.spawnId == spawnId; });
 }
 
 // Give up the current target, unless it is a boss
@@ -2002,7 +2128,8 @@ bool BotLifeMgr::LeadBackToShore(Player* bot, BotLifeInfo& t, uint32 now)
         if (now >= t.shoreCheckAt && (!known || (here - shore).length() > 10.0f))
         {
             t.shoreCheckAt = now + 5000;
-            if (!OffNavMesh(bot) && ((known && WayOnFoot(bot, here, shore, SHORE_REACH)) || WalksToEntrance(bot)))
+            // never a point under water: the bottom of a pool can reach itself on foot and nothing else
+            if (!OffNavMesh(bot) && !bot->IsUnderWater() && ((known && WayOnFoot(bot, here, shore, SHORE_REACH)) || WalksToEntrance(bot)))
             {
                 t.shoreInstance = bot->GetInstanceId();
                 t.shoreX = here.x;
@@ -2013,6 +2140,10 @@ bool BotLifeMgr::LeadBackToShore(Player* bot, BotLifeInfo& t, uint32 now)
         return false;
     }
     if (!known || now - t.noWaySince < 3000 || t.shoreReturns >= SHORE_RETURNS)
+        return false;
+    // a boss is not given up here, the lead sets the party down at him; that needs the clock of noWaySince
+    bool const boss = IsBossSpawn(bot->GetMapId(), t.dungeonTarget);
+    if (boss && now - t.noWaySince >= 10000)
         return false;
     if (WayOnFoot(bot, here, shore, SHORE_REACH))
     {
@@ -2031,15 +2162,17 @@ bool BotLifeMgr::LeadBackToShore(Player* bot, BotLifeInfo& t, uint32 now)
             if (Player* member = ref->GetSource())
                 if (member->IsInWorld() && member->FindMap() == bot->FindMap() && member->IsInCombat())
                     return false;
-    t.noWaySince = 0;
     if (!WayOnFoot(bot, shore, G3D::Vector3(t.destX, t.destY, t.destZ)))
     {
-        // a boss is not given up here, the target choice sets the party down at it
+        if (boss)
+            return false;
+        t.noWaySince = 0;
         SkipDungeonTrash(bot, t, "no path");
         if (!t.dungeonTarget)
             t.hasDest = false;
         return false;
     }
+    t.noWaySince = 0;
     ++t.shoreReturns;
     BL_LOG_INFO("playerbots", "BotLife {}: map {} lead has no way on foot from {:.0f} {:.0f} {:.0f} to {:.0f} {:.0f} {:.0f}, brought back to {:.0f} {:.0f} {:.0f}",
         bot->GetName(), bot->GetMapId(), here.x, here.y, here.z, t.destX, t.destY, t.destZ, shore.x, shore.y, shore.z);
@@ -2194,6 +2327,24 @@ bool PathThroughHarmfulLiquid(Player const* bot, PathGenerator const& path)
     return false;
 }
 
+// the way leads over shelled ground
+static bool PathOverShelledGround(Player const* bot, PathGenerator const& path)
+{
+    Movement::PointsArray const& points = path.GetPath();
+    for (size_t i = 1; i < points.size(); ++i)
+    {
+        G3D::Vector3 const step = points[i] - points[i - 1];
+        uint32 const parts = uint32(step.length() / 5.0f) + 1;
+        for (uint32 k = 0; k <= parts; ++k)
+        {
+            G3D::Vector3 const p = points[i - 1] + step * (float(k) / float(parts));
+            if (BotLifeShelledGround(bot->GetMapId(), p.x, p.y, p.z))
+                return true;
+        }
+    }
+    return false;
+}
+
 // A path for the lead of a dungeon group. The smoothing of the path generator can step to and fro over one edge until its 200 points are used
 // up; the core then reports "no path" although the way was found. Blackrock Depths, at 1128 -191 -65: every target further on failed that
 // way and the lead stood there until the run ended. The corners of the same way are right, so they are taken instead. True: these are corners.
@@ -2260,6 +2411,55 @@ static bool HasFightableAttacker(Player const* member)
             return true;
     return false;
 }
+
+// Every attacker of the party is more than 100 yards from the member that it attacks: a fight that nobody can have. Dire Maul: an imp that
+// was left behind on another floor, 314 yards away, held its group in combat for three minutes.
+static bool OnlyFarAttackers(Player const* bot)
+{
+    bool any = false;
+    if (Group const* group = bot->GetGroup())
+        for (GroupReference const* ref = group->GetFirstMember(); ref; ref = ref->next())
+            if (Player* member = ref->GetSource())
+                if (member->IsInWorld() && member->IsAlive() && member->FindMap() == bot->FindMap())
+                    for (Unit* a : member->getAttackers())
+                    {
+                        if (member->GetExactDist(a) <= 100.0f)
+                            return false;
+                        any = true;
+                    }
+    return any;
+}
+
+// Why nobody hits the attackers of a stuck fight: per member its target, and the sight and the way to the nearest attacker of the party
+static void LogStuckFight(Player* bot)
+{
+    Group* group = bot->GetGroup();
+    if (!group)
+        return;
+    std::vector<Player*> members;
+    for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
+        if (Player* member = ref->GetSource())
+            if (member->IsInWorld() && member->FindMap() == bot->FindMap())
+                members.push_back(member);
+    for (Player* member : members)
+    {
+        Unit* nearest = nullptr;
+        for (Player* other : members)
+            for (Unit* a : other->getAttackers())
+                if (a->IsAlive() && (!nearest || member->GetExactDist(a) < member->GetExactDist(nearest)))
+                    nearest = a;
+        if (!nearest)
+            return;
+        PathGenerator path(member);
+        path.CalculatePath(nearest->GetPositionX(), nearest->GetPositionY(), nearest->GetPositionZ(), false);
+        BL_LOG_INFO("playerbots", "BotLife: stuck fight member {} at {:.1f} {:.1f} {:.1f}: alive {}, combat {}, victim {}, moving {}, motion {}, nearest attacker {} {:.1f} yd, los {}, valid target {}, path type {:#x}",
+            member->GetName(), member->GetPositionX(), member->GetPositionY(), member->GetPositionZ(), member->IsAlive() ? 1 : 0,
+            member->IsInCombat() ? 1 : 0, member->GetVictim() ? member->GetVictim()->GetName() : std::string("-"), member->isMoving() ? 1 : 0,
+            uint32(member->GetMotionMaster()->GetCurrentMovementGeneratorType()), nearest->GetEntry(), member->GetExactDist(nearest),
+            member->IsWithinLOSInMap(nearest) ? 1 : 0, member->IsValidAttackTarget(nearest) ? 1 : 0, uint32(path.GetPathType()));
+    }
+}
+
 // an attacker the bot can fight and also sees (not hidden by the instance, not stealthed for it)
 static bool HasVisibleFightableAttacker(Player const* bot)
 {
@@ -2793,6 +2993,31 @@ static bool FellBelowFloor(Player const* bot, BotLifeInfo const& t)
     return !(up.GetPathType() & NO_WAY);
 }
 
+// The player keeps the lead from going on ("stay", passive): DungeonLeaderUpdate does not run, and its time limits must not run out
+// meanwhile. They start again after the pause. Not in here: what counts its own ticks (at most two seconds each), what starts again by
+// itself after a gap, and the waits for something that happens in the instance without the lead.
+void BotLifeMgr::HoldDungeonClocks(Player* bot, BotLifeInfo& t, uint32 now)
+{
+    t.dungeonPausedAt = now;
+    t.dungeonEngageSince = 0;
+    t.lastProgressCheck = 0;   // also starts the clock of the best distance again
+    for (uint32* since : { &t.dungeonTargetSince, &t.dungeonBossSince, &t.fightSince, &t.doorBlockedSince, &t.doorDetourSince, &t.altarRoundAt,
+        &t.cutOffSince, &t.lfgLeadSince, &t.realWaitSince, &t.rezWaitSince, &t.partyWaitSince,
+        &t.barProgressAt, &t.lyceumProgressAt, &t.bfSince, &t.gizrulSince })
+        if (*since)
+            *since = now;
+    if (!t.escortNpc.IsEmpty())
+        t.escortUntil = now + ESCORT_LIMIT;
+    t.tombFarSince.clear();
+    if (bot->GetMapId() == UBRS_MAP)
+    {
+        std::shared_ptr<UbrsAltarState> const altarState = UbrsAltar(bot->GetInstanceId());
+        altarState->lastTick = 0;
+        if (altarState->gatherSince)
+            altarState->gatherSince = now;
+    }
+}
+
 bool BotLifeMgr::DungeonLeaderUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 now)
 {
     Player* bot = botAI->GetBot();
@@ -2938,7 +3163,7 @@ bool BotLifeMgr::DungeonLeaderUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 
                     if (!c || !c->IsAlive() || !c->AI() || !c->AI()->IsEscorted())
                         continue;
                     t.escortNpc = c->GetGUID();
-                    t.escortUntil = now + 25 * MINUTE * IN_MILLISECONDS;
+                    t.escortUntil = now + ESCORT_LIMIT;
                     BL_LOG_INFO("playerbots", "BotLife: leader {} stays with {} ({}), escorted by {} of the group", bot->GetName(),
                         c->GetName(), c->GetEntry(), member->GetName());
                     break;
@@ -3114,11 +3339,14 @@ bool BotLifeMgr::DungeonLeaderUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 
             nk.first = t.dungeonKills;
             nk.second = now;
         }
-        else if (now - nk.second > 180000)
+        else if (now - nk.second > 180000 || (now - nk.second > 30000 && OnlyFarAttackers(bot)))
         {
+            bool const farOnly = OnlyFarAttackers(bot);
+            uint32 const quietFor = (now - nk.second) / IN_MILLISECONDS;
             nk.second = now;
-            BL_LOG_INFO("playerbots", "BotLife: {} stuck fight in dungeon map {} at {:.0f} {:.0f} {:.0f}: party in combat 3 min without a kill - combat stop, target spawn {} skipped",
-                bot->GetName(), bot->GetMapId(), bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ(), t.dungeonTarget);
+            BL_LOG_INFO("playerbots", "BotLife: {} stuck fight in dungeon map {} at {:.0f} {:.0f} {:.0f}: party in combat {} s without a kill - combat stop, target spawn {}{}",
+                bot->GetName(), bot->GetMapId(), bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ(), quietFor, t.dungeonTarget,
+                farOnly ? " kept, the attackers are far away" : " skipped");
             if (Group* group = bot->GetGroup())
                 for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
                     if (Player* member = ref->GetSource())
@@ -3133,8 +3361,9 @@ bool BotLifeMgr::DungeonLeaderUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 
                                     attacker->ToCreature() && attacker->ToCreature()->IsInEvadeMode() ? 1 : 0);
                             QueueCombatStop(member);
                         }
+            LogStuckFight(bot);
             // (stuckattacker) do not stand still: the attacker that holds a member becomes the target of the whole group
-            if (Group* grp = bot->GetGroup())
+            if (Group* grp = farOnly ? nullptr : bot->GetGroup())
             {
                 ObjectGuid pick;
                 for (GroupReference* ref = grp->GetFirstMember(); ref && pick.IsEmpty(); ref = ref->next())
@@ -3173,7 +3402,7 @@ bool BotLifeMgr::DungeonLeaderUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 
                             break;
                         }
             }
-            if (t.dungeonTarget && !stuckBoss)
+            if (t.dungeonTarget && !stuckBoss && !farOnly)
                 t.dungeonSkip.insert(t.dungeonTarget);
             t.dungeonTarget = 0;
             t.hasDest = false;
@@ -3228,6 +3457,8 @@ bool BotLifeMgr::DungeonLeaderUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 
         }
     }
 
+    if (ShelledGroundTick(bot, t, now))
+        return true;
     if (_loot && (!t.lootTarget.IsEmpty() || !t.lootQueue.empty()) && DoLoot(bot, t, now))
         return true;
     if (now >= t.nextBagCheck)
@@ -3546,6 +3777,8 @@ bool BotLifeMgr::DungeonLeaderUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 
             bool const start = t.dungeonKills == 0;
             if (run.walkTo)
             {
+                if (t.dungeonPausedAt > run.walkSince)   // the player kept the lead from going on: the walk starts again
+                    run.walkSince = t.dungeonPausedAt;
                 Creature* npc = SpawnCreature(qmap, run.walkTo);
                 if (!npc && now - run.walkSince < 15000)
                     return true;   // (part 2: set down at its spawn point - its grid is loading)
@@ -3824,6 +4057,8 @@ bool BotLifeMgr::DungeonLeaderUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 
         t.dungeonBossSeen = t.dungeonBosses;
         t.dungeonBossSince = now;
         t.dungeonBossKills = t.dungeonKills;
+        // the hops count per boss: Commander Ri'mok took what was left of them, and Raigonn behind him was given up without one
+        t.dungeonDynPicks.erase(0xFFFFFFFFu);
     }
 
     Map* map = bot->GetMap();
@@ -3837,7 +4072,7 @@ bool BotLifeMgr::DungeonLeaderUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 
 
     // a boss on a part of the map the navmesh does not connect (Lord Serpentis and Verdan on their ledge
     // in Wailing Caverns, Lord Godfrey in Shadowfang Keep). With no real player in the instance the party is set down
-    // about 15 yards from the boss, on its own part of the map, at most twice per run (the count is kept in
+    // about 15 yards from the boss, on its own part of the map, at most BotLifeBossHopLimit times per boss (the count is kept in
     // dungeonDynPicks under a key no creature has).
     auto hopToBoss = [&](Creature* boss) -> bool
     {
@@ -3845,7 +4080,7 @@ bool BotLifeMgr::DungeonLeaderUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 
         if (!boss || !boss->IsAlive() || !bot->IsValidAttackTarget(boss) || RealPlayerNear(bot, 100000.0f))
             return false;
         uint32& hops = t.dungeonDynPicks[BOSS_HOP_KEY];
-        if (hops >= 2)
+        if (hops >= BotLifeBossHopLimit(map->GetId()))
             return false;
         ++hops;
         float x = boss->GetPositionX(), y = boss->GetPositionY(), z = boss->GetPositionZ();
@@ -3882,6 +4117,9 @@ bool BotLifeMgr::DungeonLeaderUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 
             float const ground = map->GetHeight(boss->GetPhaseMask(), x, y, boss->GetPositionZ() + 3.0f, true, 10.0f);
             z = ground > INVALID_HEIGHT ? ground : boss->GetPositionZ();
         }
+        // on shelled ground the lead would walk off again at once, and the hop is lost
+        if (BotLifeShelledGround(map->GetId(), x, y, z))
+            BotLifeBossSetDown(boss->GetEntry(), x, y, z);
         float const o = std::atan2(boss->GetPositionY() - y, boss->GetPositionX() - x);
         BL_LOG_INFO("playerbots", "BotLife {}: map {} sets the party down at boss {} ({}): no path from {:.0f} {:.0f} {:.0f}, now at {:.0f} {:.0f} {:.0f} ({:.0f} yd from it)",
             bot->GetName(), map->GetId(), boss->GetName(), boss->GetEntry(), bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ(),
@@ -3903,17 +4141,20 @@ bool BotLifeMgr::DungeonLeaderUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 
         if (RealPlayerNear(bot, 100000.0f))
             return false;
         uint32& hops = t.dungeonDynPicks[0xFFFFFFFFu];
-        if (hops >= 2)
+        if (hops >= BotLifeBossHopLimit(map->GetId()))
             return false;
         ++hops;
-        float const o = std::atan2(s.y - bot->GetPositionY(), s.x - bot->GetPositionX());
+        float x = s.x, y = s.y, z = s.z;
+        float o = std::atan2(s.y - bot->GetPositionY(), s.x - bot->GetPositionX());
+        if (BotLifeShelledGround(map->GetId(), x, y, z) && BotLifeBossSetDown(s.entry, x, y, z))
+            o = std::atan2(s.y - y, s.x - x);
         BL_LOG_INFO("playerbots", "BotLife {}: map {} sets the party down at the spawn of boss {} (not loaded): no path from {:.0f} {:.0f} {:.0f}",
             bot->GetName(), map->GetId(), s.entry, bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ());
         if (Group* group = bot->GetGroup())
             for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
                 if (Player* member = ref->GetSource())
                     if (member->GetMap() == map && member->IsAlive())
-                        QueueTeleport(member, map->GetId(), s.x + frand(-2.0f, 2.0f), s.y + frand(-2.0f, 2.0f), s.z + 0.5f, o);
+                        QueueTeleport(member, map->GetId(), x + frand(-2.0f, 2.0f), y + frand(-2.0f, 2.0f), z + 0.5f, o);
         t.hasDest = false;
         t.path.clear();
         Count(BLC_UNSTUCK);
@@ -3922,6 +4163,18 @@ bool BotLifeMgr::DungeonLeaderUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 
 
     // inside the tomb the event comes first: the targets behind the shut exit would only leave the lead waiting
     if (BrdTombTick(botAI, t, now, false))
+        return true;
+    // a door NPC whose boss is down: ask him before the next pull
+    if (DoorNpcTick(botAI, t, now))
+        return true;
+    // the objects that open the way to the next boss
+    if (BossObjectTick(botAI, t, now))
+        return true;
+    // an altar was clicked: wait for its boss
+    if (AltarBossTick(t, bot, now))
+        return true;
+    // a scripted stretch on the way to the next boss comes before the trash elsewhere
+    if (AdvanceTick(botAI, t, now))
         return true;
     // he comes running when Halycon is dead and is gone after five minutes
     if (LbrsGizrulTick(botAI, t, now))
@@ -4093,15 +4346,25 @@ bool BotLifeMgr::DungeonLeaderUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 
                         break;
                     }
         }
-        // 40 kills since the last boss, or since the start - nearest-first kept picking trash all over the map: Dire
+        // BossFirstKills: 40 kills since the last boss, or since the start - nearest-first kept picking trash all over the map: Dire
         // Maul ended "stuck with no boss" after 18 minutes, Gnomeregan with 1 of 4 bosses after 138 more kills in 25 minutes. The
         // bosses still in the list are tried ahead of the trash, as extra entries: one without a usable path is passed over without
         // skip or hop and keeps its normal turn.
         size_t bossEarly = 0;
-        if (t.dungeonKills >= t.dungeonBossKills + 40)
+        // three targets in a row given up on one spot: the lead is cut off there, every other one would cost it another minute. The
+        // bosses go first then, and without a path the party is set down at one (as at every boss where that is the rule)
+        // With no hop left it is the other way round: a boss would only be given up from here, so the trash goes first.
+        bool const canHop = t.dungeonDynPicks[0xFFFFFFFFu] < BotLifeBossHopLimit(map->GetId()) && !RealPlayerNear(bot, 100000.0f);
+        bool const stuckHere = t.stuckSkips && bot->GetExactDist2d(t.stuckX, t.stuckY) < 5.0f;
+        bool const cutOff = stuckHere && canHop && t.stuckSkips >= 3;
+        bool const hopEarly = cutOff || (t.dungeonBosses && BotLifeBossesByHop(bot->GetMapId()));
+        if (stuckHere && !canHop)
+            std::stable_partition(candidates.begin(), candidates.end(), [](auto const& a) { return !std::get<1>(a)->boss; });
+        else if (cutOff || BossesFirst(bot->GetMapId(), t))
         {
             auto bosses = candidates;
-            bosses.erase(std::remove_if(bosses.begin(), bosses.end(), [](auto const& a) { return !std::get<1>(a)->boss; }), bosses.end());
+            bosses.erase(std::remove_if(bosses.begin(), bosses.end(), [&](auto const& a)
+                { return !std::get<1>(a)->boss || (!canHop && t.bossLater.count(std::get<1>(a)->spawnId)); }), bosses.end());
             bossEarly = bosses.size();
             candidates.insert(candidates.begin(), bosses.begin(), bosses.end());
         }
@@ -4194,6 +4457,10 @@ bool BotLifeMgr::DungeonLeaderUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 
                     bot->GetName(), bot->GetMapId(), s->spawnId, c ? c->GetName() : std::string("not loaded"));
                 usable = false;
             }
+            // several members died on the shelled ground of the way already: not through it again
+            if (usable && s->boss && t.shelledDeaths >= 5 && !GroupHasPlayer(bot) && t.dungeonDynPicks[0xFFFFFFFFu] < BotLifeBossHopLimit(map->GetId())
+                && PathOverShelledGround(bot, path))
+                usable = false;
             if (usable)
             {
                 OpenPlayerDoorOnPath(bot, path);
@@ -4223,6 +4490,13 @@ bool BotLifeMgr::DungeonLeaderUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 
                 if (early)
                     BL_LOG_INFO("playerbots", "BotLife {}: map {} boss spawn {} ({}) goes before the trash, {} kills since the last boss",
                         bot->GetName(), bot->GetMapId(), s->spawnId, s->entry, t.dungeonKills - t.dungeonBossKills);
+                current = s;
+                creature = c;
+                break;
+            }
+            if (early && hopEarly && (c ? hopToBoss(c) : hopToSpawn(*s)))
+            {
+                t.stuckSkips = 0;
                 current = s;
                 creature = c;
                 break;
@@ -4347,17 +4621,34 @@ bool BotLifeMgr::DungeonLeaderUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 
                     break;
                 }
             }
+            // a boss that an altar summons has no spawn: while that altar was not used he is still to come. Uldaman ended without
+            // Archaedas, with all the other bosses dead and the walk to the first altar given up
+            bool altarLeft = false;
+            auto const objectsIt = s_eventObjects.find(map->GetId());
+            if (objectsIt != s_eventObjects.end() && t.gossipUsed.size() < 5)
+                for (BotLifeAltarBoss const& a : s_altarBosses)
+                    for (DungeonEventObject const& o : objectsIt->second)
+                        if (a.mapId == map->GetId() && a.altar == o.entry && (o.spawnMask & diffBit) && !t.gossipUsed.count(o.guid | 0x80000000u))
+                            altarLeft = true;
+            aliveBoss = aliveBoss || altarLeft;
             uint32& rounds = t.gossipEmpty[0x3FFFFFF0u + (t.dungeonBosses & 0xF)];   // rounds per boss count
+            // a round for the altar lasts at least 30 seconds, a walk to it longer; also the last one, then the run may end
+            if (altarLeft && t.altarRoundAt && now - t.altarRoundAt < 30000)
+                return true;
             if (aliveBoss && rounds < 3)
             {
                 ++rounds;
+                t.altarRoundAt = now;
                 BL_LOG_INFO("playerbots", "BotLife {}: map {} bosses still alive after the sweep, round {} of 3: sealed boss and event objects again",
                     bot->GetName(), map->GetId(), rounds);
                 t.dungeonSealedVisited.clear();
                 t.dungeonSealedTarget = 0;
                 for (auto it = t.gossipEmpty.begin(); it != t.gossipEmpty.end();)   // event objects given up earlier: again
-                    it = ((it->first & 0xE0000000u) == 0x20000000u && it->first < 0x3FFFFFF0u) ? t.gossipEmpty.erase(it) : std::next(it);
+                    it = (((it->first & 0xE0000000u) == 0x20000000u && it->first < 0x3FFFFFF0u)
+                        || (altarLeft && (it->first & 0xC0000000u) == 0xC0000000u)) ? t.gossipEmpty.erase(it) : std::next(it);
                 t.nextGossipTry = 0;
+                if (altarLeft)
+                    return true;   // straight to it
                 t.dungeonSealedWait = now + 30000;
                 return true;
             }
@@ -4527,6 +4818,13 @@ bool BotLifeMgr::DungeonLeaderUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 
             SetDest(t, map->GetId(), tx, ty, tz, 8.0f);
     }
     Travel(bot, t, now);
+    // no first step towards a boss for eight seconds: set down at once. One that walks about gave the lead a new destination, and
+    // the clock of the walk a new start, every few seconds (Commander Ri'mok: three minutes)
+    if (t.hasDest && current->boss && creature && t.noWaySince && now - t.noWaySince > 8000 && now - t.noWayAt < 5000 && hopToBoss(creature))
+    {
+        t.noWaySince = 0;
+        return true;
+    }
     if (!t.hasDest)
     {
         // stuck: a closed door, or this one is not reachable
@@ -4534,6 +4832,15 @@ bool BotLifeMgr::DungeonLeaderUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 
             return true;
         if (current->boss && hopToBoss(creature))
             return true;
+        // no hop left: put off once, the trash on the way goes first; the second time he is given up
+        if (current->boss && t.bossLater.insert(current->spawnId).second)
+        {
+            BL_LOG_INFO("playerbots", "BotLife {}: map {} puts boss spawn {} ({}) off, not reachable from {:.0f} {:.0f} {:.0f}", bot->GetName(),
+                bot->GetMapId(), current->spawnId, current->entry, bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ());
+            CountStuck(bot, t);
+            t.dungeonTarget = 0;
+            return true;
+        }
         SkipDungeonTarget(bot, t, "unreachable");
         t.dungeonTarget = 0;
     }
@@ -4553,6 +4860,7 @@ namespace
         BotLifeMgr const* mgr;
         std::unordered_set<uint32> const& listed;
         float range;
+        float bossRange;
 
         bool operator()(Creature* c) const
         {
@@ -4596,7 +4904,7 @@ namespace
             }
             // a summoned boss (Majordomo Executus with his Flamewakers, Ragnaros) stands far from the
             // last listed spawn: a boss counts within 400 yards, the rest within the usual range
-            if (!bot->IsWithinDistInMap(c, boss ? 400.0f : range) || !c->IsHostileTo(bot))
+            if (!bot->IsWithinDistInMap(c, boss ? bossRange : range) || !c->IsHostileTo(bot))
                 return false;
             return bot->IsValidAttackTarget(c, nullptr, nullptr, true);
         }
@@ -4610,12 +4918,16 @@ namespace
 Creature* BotLifeMgr::PickUnlistedTarget(Player* bot, BotLifeInfo& t, uint32 now, uint32 tickDelta)
 {
     static thread_local uint32 t_lastUnlistedLog = 0;
-    UnlistedTargetCheck check{ bot, t, this, _instanceSpawnIds, 80.0f };
+    UnlistedTargetCheck check{ bot, t, this, _instanceSpawnIds, 80.0f, 400.0f };
     Creature* target = nullptr;
     if (!t.dungeonDynTarget.IsEmpty())
     {
         target = ObjectAccessor::GetCreature(*bot, t.dungeonDynTarget);
-        if (target && !check(target))
+        // a boss picked at the edge of the range stays the target while the way to him leads away first: Baelog in Uldaman was lost and
+        // picked again ten times, and the walk to the altar in between never got its time
+        UnlistedTargetCheck keep = check;
+        keep.bossRange = 600.0f;
+        if (target && !keep(target))
             target = nullptr;
         if (target)
         {
@@ -4992,6 +5304,7 @@ bool BotLifeMgr::VisitSealedBoss(Player* bot, BotLifeInfo& t, Map* map, uint32 d
         for (BotLifeInstanceSpawn const& s : it->second)
         {
             if (!(s.boss || IsBossSummoner(map->GetId(), s.entry)) || (!(s.spawnMask & diffBit)) || t.dungeonSealedVisited.count(s.spawnId)
+                || BossWaitsForEvent(bot, t, s.entry)   // the event object first, standing next to this boss starts nothing
                 || OutsideWing(t.dungeonWingArea, t.dungeonWingList, s.spawnId, s.area))
                 continue;
             if (t.dungeonSealedTarget && t.dungeonSealedTarget != s.spawnId)
@@ -5150,6 +5463,11 @@ BotLifeBossCount BotLifeMgr::CountBosses(BotLifeDungeon const& d, Player* leader
 {
     // bosses without a spawn of their own (Helix comes on the back of the Oaf, Vazruden on his dragon) or that yield (the Trial of
     // the King): the state of their encounter counts
+    // encounters that are friendly to one side, which has no fight with them (Uldaman: the Lost Dwarves)
+    static constexpr struct { uint32 map, entry, friendlyTo; } oneSided[] =
+    {
+        { 70, 6906, ALLIANCE },     // Baelog
+    };
     static constexpr struct { uint32 map, entry, bossId; char const* name; } byState[] =
     {
         { 36, 47296, 1, "Helix Gearbreaker" },        // DATA_HELIX (deadmines.h)
@@ -5196,6 +5514,9 @@ BotLifeBossCount BotLifeMgr::CountBosses(BotLifeDungeon const& d, Player* leader
         {
             if (!s.boss || !(s.spawnMask & (1u << d.difficulty)) || stated.count(s.entry) || BotLifeSharedEncounterBoss(s.entry)
                 || OutsideWing(d.wingArea, d.wingList ? d.id : 0, s.spawnId, s.area))
+                continue;
+            if (std::any_of(std::begin(oneSided), std::end(oneSided),
+                [&](auto const& o) { return o.map == d.map && o.entry == s.entry && o.friendlyTo == inside->GetTeam(); }))
                 continue;
             CreatureTemplate const* ct = sObjectMgr->GetCreatureTemplate(s.entry);
             if (!ct || ct->rank == CREATURE_ELITE_RARE || ct->rank == CREATURE_ELITE_RAREELITE)
@@ -5367,6 +5688,354 @@ bool BotLifeMgr::GossipApproachTimedOut(Player* bot, BotLifeInfo& t, uint32 key,
     if (bot->isMoving())
         bot->StopMoving();
     return true;
+}
+
+static constexpr uint32 SHELTER_TRIPS = 4;   // per run, those with a dead member apart
+
+// The lead on shelled ground does not wait or rest there: with a member dead, hurt or far behind it goes to the shelter, where the
+// party gathers. True while it walks there. Gate of the Setting Sun: nearly all deaths were bombs on one
+// ramp, most of them of members that had just got up.
+bool BotLifeMgr::ShelledGroundTick(Player* bot, BotLifeInfo& t, uint32 now)
+{
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+    if (!bot->IsAlive() || bot->IsBeingTeleported() || !BotLifeShelledGround(bot->GetMapId(), bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ())
+        || !BotLifeShelter(bot, x, y, z) || GroupHasPlayer(bot))
+        return false;
+    bool unfit = bot->GetHealthPct() < 60.0f, dead = false;
+    if (Group* group = bot->GetGroup())
+        for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
+            if (Player* member = ref->GetSource())
+                if (member != bot)
+                {
+                    dead = dead || !member->IsAlive();
+                    unfit = unfit || member->FindMap() != bot->FindMap() || !member->IsAlive() || member->GetHealthPct() < 60.0f
+                        || bot->GetExactDist(member) > 50.0f;
+                }
+    if (!unfit)
+        return false;
+    // a new trip: the last one ended, or it takes too long. Without a dead member only so many per run, or the lead goes to and fro
+    if (!t.shelterTick || now - t.shelterTick > 10000 || now - t.shelterSince > 30000)
+    {
+        if (!dead && t.shelterTrips >= SHELTER_TRIPS)
+            return false;
+        if (!dead)
+            ++t.shelterTrips;
+        t.shelterSince = now;
+        BL_LOG_INFO("playerbots", "BotLife {}: map {} leaves the shelled ground at {:.0f} {:.0f} {:.0f} for {:.0f} {:.0f} {:.0f}, member dead {}, trip {} of {}",
+            bot->GetName(), bot->GetMapId(), bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ(), x, y, z, dead ? 1 : 0, t.shelterTrips, SHELTER_TRIPS);
+    }
+    t.shelterTick = now;
+    t.resting = false;
+    t.lootTarget.Clear();
+    t.dungeonTarget = 0;
+    t.dungeonGateTarget = false;
+    t.dungeonEngageSince = 0;
+    t.hasDest = false;
+    if (bot->IsSitState())
+        bot->SetStandState(UNIT_STAND_STATE_STAND);
+    if (!bot->isMoving() || now - t.lastMoveOrder > 2500)
+    {
+        bot->GetMotionMaster()->MovePoint(0, x, y, z, true);
+        t.lastMoveOrder = now;
+    }
+    return true;
+}
+
+// Once the boss of BotLifeBossObjectList is down the lead uses his objects, the nearest first; true while it is busy with them
+bool BotLifeMgr::BossObjectTick(PlayerbotAI* botAI, BotLifeInfo& t, uint32 now)
+{
+    Player* bot = botAI->GetBot();
+    if (!bot->IsAlive() || bot->IsInCombat())
+        return false;
+    for (BotLifeBossObjects const& b : BotLifeBossObjectList())
+    {
+        if (b.mapId != bot->GetMapId())
+            continue;
+        auto const spawnsIt = _instanceSpawns.find(b.mapId);
+        auto const objectsIt = s_eventObjects.find(b.mapId);
+        if (spawnsIt == _instanceSpawns.end() || objectsIt == s_eventObjects.end())
+            continue;
+        Map* map = bot->GetMap();
+        bool bossDown = false;
+        for (BotLifeInstanceSpawn const& s : spawnsIt->second)
+            if (s.entry == b.bossEntry)
+            {
+                Creature* boss = SpawnCreature(map, s.spawnId);
+                bossDown = boss ? !boss->IsAlive() : map->GetCreatureRespawnTime(s.spawnId) != 0;
+                break;
+            }
+        if (!bossDown)
+            continue;
+        DungeonEventObject const* next = nullptr;
+        for (DungeonEventObject const& o : objectsIt->second)
+        {
+            uint32 const nearKey = o.guid | 0x80000000u, farKey = o.guid | 0xC0000000u;
+            if (o.entry < b.firstObject || o.entry > b.lastObject || !(o.spawnMask & (1u << uint32(map->GetDifficulty())))
+                || t.gossipEmpty.count(nearKey) || t.gossipUsed.count(nearKey) || t.gossipUsed.count(farKey))
+                continue;
+            if (!next || bot->GetExactDist(o.x, o.y, o.z) < bot->GetExactDist(next->x, next->y, next->z))
+                next = &o;
+        }
+        if (!next)
+            continue;
+        uint32 const farKey = next->guid | 0xC0000000u;
+        if (GameObject* go = bot->FindNearestGameObject(next->entry, 60.0f))
+            if (go->HasFlag(GAMEOBJECT_FIELD_FLAGS, GO_FLAG_NOT_SELECTABLE))
+            {
+                t.gossipUsed.insert(farKey);   // used already, by a player of the group
+                return true;
+            }
+        t.dungeonTarget = 0;
+        t.dungeonGateTarget = false;
+        t.dungeonEngageSince = 0;
+        t.hasDest = false;
+        // the rest of the way and the click are those of every event object, with a time limit of their own
+        if (bot->GetExactDist(next->x, next->y, next->z) < 20.0f && std::fabs(bot->GetPositionZ() - next->z) < 6.0f)
+        {
+            uint32& spent = t.gossipEmpty[0x68000000u | next->entry];   // a minute next to it, then it is given up
+            spent += t.bossObjectTick ? std::min<uint32>(now - t.bossObjectTick, 2000) : 0;
+            t.bossObjectTick = now;
+            if (spent > 60000)
+            {
+                t.gossipUsed.insert(farKey);
+                BL_LOG_INFO("playerbots", "BotLife {}: map {} gives up event object {}", bot->GetName(), bot->GetMapId(), next->entry);
+                return true;
+            }
+            t.nextGossipTry = std::min(t.nextGossipTry, now + 5000);
+            TryEventGossip(botAI, t, now);
+            return true;
+        }
+        if (GossipApproachTimedOut(bot, t, farKey, std::to_string(next->entry), now, 90000))
+            return true;
+        if (!bot->isMoving() || now - t.lastMoveOrder > 2500)
+        {
+            bot->GetMotionMaster()->MovePoint(0, next->x, next->y, next->z, true);
+            t.lastMoveOrder = now;
+        }
+        return true;
+    }
+    return false;
+}
+
+// the lead walks to the NPC of s_doorNpcs and asks him to open his door; true while it does so
+bool BotLifeMgr::DoorNpcTick(PlayerbotAI* botAI, BotLifeInfo& t, uint32 now)
+{
+    Player* bot = botAI->GetBot();
+    if (!bot->IsAlive() || bot->IsInCombat())
+        return false;
+    for (BotLifeDoorNpc const& d : s_doorNpcs)
+    {
+        if (d.mapId != bot->GetMapId())
+            continue;
+        auto npcsIt = s_eventNpcs.find(d.mapId);
+        auto spawnsIt = _instanceSpawns.find(d.mapId);
+        if (npcsIt == s_eventNpcs.end() || spawnsIt == _instanceSpawns.end())
+            continue;
+        Map* map = bot->GetMap();
+        bool bossDown = false;
+        for (BotLifeInstanceSpawn const& s : spawnsIt->second)
+            if (s.entry == d.afterBossEntry)
+            {
+                Creature* boss = SpawnCreature(map, s.spawnId);
+                bossDown = boss ? !boss->IsAlive() : map->GetCreatureRespawnTime(s.spawnId) != 0;
+                break;
+            }
+        if (!bossDown)
+            continue;
+        for (DungeonQuestNpc const& n : npcsIt->second)
+        {
+            uint32 const key = n.spawnId | 0x40000000u;   // the walk to a far event NPC, as TryEventGossip keys it
+            if (n.entry != d.npcEntry || t.gossipUsed.count(n.spawnId) || t.gossipUsed.count(key))
+                continue;
+            Creature* npc = SpawnCreature(map, n.spawnId);
+            if (npc && (!npc->IsAlive() || !npc->HasFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_GOSSIP)))
+                continue;   // already asked (by a player of the group): he has nothing to say any more
+            if (npc && GossipReached(bot, npc))
+            {
+                bot->StopMoving();
+                t.nextGossipTry = 0;
+                if (!TryEventGossip(botAI, t, now, npc))
+                    return false;
+                t.escortNpc.Clear();   // he opens the door on his own, nobody has to stay with him
+                return true;
+            }
+            if (now < t.doorNpcCheck)
+                return false;
+            float const x = npc ? npc->GetPositionX() : n.x, y = npc ? npc->GetPositionY() : n.y, z = npc ? npc->GetPositionZ() : n.z;
+            PathGenerator path(bot);
+            path.CalculatePath(x, y, z, false);
+            if ((path.GetPathType() & PATHFIND_NOPATH) || ClosedDoorOnPath(bot, path))
+            {
+                t.doorNpcCheck = now + 5000;
+                return false;
+            }
+            if (GossipApproachTimedOut(bot, t, key, std::to_string(n.entry), now, 150000))
+                return true;
+            if (!bot->isMoving() || now - t.lastMoveOrder > 2500)
+            {
+                bot->GetMotionMaster()->MovePoint(0, x, y, z, true);
+                t.lastMoveOrder = now;
+            }
+            t.dungeonTarget = 0;
+            t.dungeonGateTarget = false;
+            t.dungeonEngageSince = 0;
+            t.hasDest = false;
+            return true;
+        }
+    }
+    return false;
+}
+
+// true while the lead stands at an altar of s_altarBosses that it clicked, until the boss is awake (then the fight takes over)
+bool BotLifeMgr::AltarBossTick(BotLifeInfo& t, Player* bot, uint32 now)
+{
+    if (!t.altarBossAt)
+        return false;
+    if (!bot->IsAlive() || bot->IsInCombat())
+        return false;   // looked at again after the fight: won, or lost and the boss sleeps again
+    if (now - t.altarBossAt < ALTAR_BOSS_WAIT)
+    {
+        if (bot->isMoving())
+            bot->StopMoving();
+        return true;
+    }
+    t.altarBossAt = 0;
+    for (BotLifeAltarBoss const& a : s_altarBosses)
+    {
+        if (a.mapId != bot->GetMapId())
+            continue;
+        // every click also brings another sleeping one, which stays asleep when the fight is won
+        if (Creature* dead = bot->FindNearestCreature(a.boss, 60.0f, false))
+        {
+            // the kill hook only hears of a last blow by a player, not by a pet, and he has no spawn to look at afterwards
+            BL_LOG_INFO("playerbots", "BotLife {}: map {} boss {} lies dead after click {} on the altar, last encounter down {}", bot->GetName(),
+                bot->GetMapId(), a.boss, t.altarBossClicks, BotLifeFinalBossDown(bot, t.dungeonLfgId) ? 1 : 0);
+            BotLifeNoteFinalBossKill(dead);
+            return false;
+        }
+        Creature* boss = bot->FindNearestCreature(a.boss, 60.0f, true);
+        GameObject* altar = bot->FindNearestGameObject(a.altar, 15.0f);
+        bool const asleep = boss && boss->HasFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE);
+        BL_LOG_INFO("playerbots", "BotLife {}: map {} boss {} after click {} on the altar: {}", bot->GetName(), bot->GetMapId(), a.boss, t.altarBossClicks,
+            !boss ? "not there" : asleep ? "asleep" : "awake");
+        if (!altar && t.altarBossVisits < ALTAR_BOSS_CLICKS)
+            t.gossipUsed.erase(t.altarBossKey);   // back from the entrance after a wipe: the altar has to be clicked again
+        if (!asleep || !altar || t.altarBossClicks >= ALTAR_BOSS_CLICKS)
+            return false;
+        altar->Use(bot);
+        bot->InterruptNonMeleeSpells(true);
+        t.altarBossAt = now;
+        ++t.altarBossClicks;
+        return true;
+    }
+    return false;
+}
+
+// walks the lead to a point of s_advancePoints; true while it walks there or holds the point for the stretch that runs
+bool BotLifeMgr::AdvanceTick(PlayerbotAI* botAI, BotLifeInfo& t, uint32 now)
+{
+    Player* bot = botAI->GetBot();
+    if (!bot->IsAlive() || bot->IsInCombat())
+        return false;
+    for (std::size_t i = 0; i < std::size(s_advancePoints); ++i)
+    {
+        BotLifeAdvancePoint const& p = s_advancePoints[i];
+        if (p.mapId != bot->GetMapId())
+            continue;
+        InstanceScript* instance = bot->GetInstanceScript();
+        uint32 const key = 0x60000000u | uint32(i);
+        // the stretch is done, but its boss still talks and cannot be attacked: the lead turned back to the trash far behind it
+        if (p.holdBoss && instance && instance->GetBossState(p.after) == DONE && instance->GetData(p.data) == DONE
+            && bot->GetExactDist(p.x, p.y, p.z) < 60.0f)
+        {
+            uint32 const doneSince = t.gossipEmpty.try_emplace(key | 0x4000u, now).first->second;   // BossesFirst reads it too
+            Creature* boss = bot->FindNearestCreature(p.holdBoss, 150.0f, true);
+            if (boss && boss->HasFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE) && now - doneSince < 60000)
+            {
+                t.dungeonTarget = 0;
+                t.dungeonGateTarget = false;
+                t.dungeonEngageSince = 0;
+                t.hasDest = false;
+                return true;
+            }
+        }
+        if (!instance || t.gossipUsed.count(key) || t.gossipUsed.count(key | 0x1000u) || instance->GetBossState(p.after) != DONE || instance->GetData(p.data) == DONE)
+            continue;
+        // next to an event object 25 yards will do, the lead walks on to the object: two leads stood 13 yards off until they gave up
+        bool const there = bot->GetExactDist(p.x, p.y, p.z) < (p.trigger ? 10.0f : 25.0f);
+        if (there && !p.trigger)
+        {
+            // the event object is next to it and comes first: the lead kept chasing bombardiers in the air that it cannot reach
+            // a time of its own, the walk to the object uses the one of GossipApproachTimedOut: two minutes at the object, without
+            // the fights and the way back after a wipe; then the point is given up
+            uint32& spent = t.gossipEmpty[key | 0x2000u];
+            uint32& lastTick = t.gossipEmpty[key | 0x8000u];
+            spent += lastTick ? std::min<uint32>(now - lastTick, 5000) : 0;
+            lastTick = now;
+            if (spent > 120000)
+            {
+                t.gossipUsed.insert(key | 0x1000u);
+                BL_LOG_INFO("playerbots", "BotLife {}: map {} gives up the event object at {:.0f} {:.0f} {:.0f}", bot->GetName(), bot->GetMapId(), p.x, p.y, p.z);
+                continue;
+            }
+            t.dungeonTarget = 0;
+            t.hasDest = false;
+            t.nextGossipTry = std::min(t.nextGossipTry, now + 5000);
+            TryEventGossip(botAI, t, now);
+            return true;
+        }
+        if (there && instance->GetData(p.data) != IN_PROGRESS)
+            t.areaTriggersFired.erase(p.trigger);   // used up without a running stretch (a wipe ended it): set it off again
+        if (!there)
+        {
+            PathGenerator path(bot);
+            path.CalculatePath(p.x, p.y, p.z, false);
+            if (p.setDown && path.GetPathType() != PATHFIND_NORMAL && !RealPlayerNear(bot, 100000.0f))
+            {
+                // three times at most, a minute apart: a wipe before the object was used brings the party back to the entrance
+                uint32 const lastKey = key | 0x80000000u;
+                auto const last = t.gossipEmpty.find(lastKey);
+                if (last != t.gossipEmpty.end() && now - last->second < 60000)
+                    continue;
+                if (t.gossipEmpty[key] >= 3)
+                {
+                    t.gossipUsed.insert(key);
+                    continue;
+                }
+                ++t.gossipEmpty[key];
+                t.gossipEmpty[lastKey] = now;
+                t.gossipEmpty.erase(key | 0x2000u);   // a new visit has its own time for the object
+                BL_LOG_INFO("playerbots", "BotLife {}: map {} sets the party down at {:.0f} {:.0f} {:.0f}: no path from {:.0f} {:.0f} {:.0f}", bot->GetName(),
+                    bot->GetMapId(), p.x, p.y, p.z, bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ());
+                if (Group* group = bot->GetGroup())
+                    for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
+                        if (Player* member = ref->GetSource())
+                            if (member->GetMap() == bot->GetMap() && member->IsAlive())
+                                QueueTeleport(member, p.mapId, p.x + frand(-2.0f, 2.0f), p.y + frand(-2.0f, 2.0f), p.z + 0.5f, bot->GetOrientation());
+                t.dungeonTarget = 0;
+                t.hasDest = false;
+                t.path.clear();
+                Count(BLC_UNSTUCK);
+                return true;
+            }
+            if (path.GetPathType() & PATHFIND_NOPATH)
+                continue;
+        }
+        // two minutes for the walk, five at the point; a fight on the way starts the time again
+        if (GossipApproachTimedOut(bot, t, there ? key : key | 0x1000u, there ? "point" : "point (walk)", now, there ? 300000 : 120000))
+            return true;
+        if (!there && (!bot->isMoving() || now - t.lastMoveOrder > 2500))
+        {
+            bot->GetMotionMaster()->MovePoint(0, p.x, p.y, p.z, true);
+            t.lastMoveOrder = now;
+        }
+        t.dungeonTarget = 0;
+        t.dungeonGateTarget = false;
+        t.dungeonEngageSince = 0;
+        t.hasDest = false;
+        return true;
+    }
+    return false;
 }
 
 // Doom'rel starts the event and both doors of the tomb shut: a member still outside would be locked out, so the lead
@@ -6133,7 +6802,7 @@ bool BotLifeMgr::WalkToNaralexDisciple(PlayerbotAI* botAI, BotLifeInfo& t, uint3
         if (muyoh && muyoh->AI() && muyoh->AI()->IsEscorted())
         {
             t.escortNpc = muyoh->GetGUID();
-            t.escortUntil = now + 25 * MINUTE * IN_MILLISECONDS;
+            t.escortUntil = now + ESCORT_LIMIT;
             return true;
         }
         if (muyoh && GossipReached(bot, muyoh))
@@ -6152,6 +6821,18 @@ bool BotLifeMgr::WalkToNaralexDisciple(PlayerbotAI* botAI, BotLifeInfo& t, uint3
         Travel(bot, t, now);
         return true;
     }
+    return false;
+}
+
+// an object of s_objectOrder whose first object is in this instance and has not been used by the lead yet
+static bool WaitsForObject(BotLifeInfo const& t, uint32 mapId, uint32 diffBit, uint32 entry, std::vector<DungeonEventObject> const& objects)
+{
+    for (BotLifeObjectOrder const& order : s_objectOrder)
+        if (order.mapId == mapId && order.object == entry)
+            for (DungeonEventObject const& o : objects)
+                if (o.entry == order.after && (o.spawnMask & diffBit) && !t.gossipUsed.count(o.guid | 0x80000000u)
+                    && !OutsideWing(t.dungeonWingArea, t.dungeonWingList, o.guid | 0x80000000u, o.area))
+                    return true;
     return false;
 }
 
@@ -6270,6 +6951,20 @@ bool BotLifeMgr::TryEventGossip(PlayerbotAI* botAI, BotLifeInfo& t, uint32 now, 
                 else if (!door)
                     t.gossipUsed.insert(uint32(best->GetDBTableGUIDLow()) | 0x80000000u);
                 best->Use(bot);
+                // the click on a ritual makes the lead channel its visual, ten minutes long at the altars of Uldaman, and a lead that
+                // casts does nothing else: the script has already answered the click
+                if (best->GetGoType() == GAMEOBJECT_TYPE_SUMMONING_RITUAL)
+                {
+                    bot->InterruptNonMeleeSpells(true);
+                    for (BotLifeAltarBoss const& a : s_altarBosses)
+                        if (a.mapId == bot->GetMapId() && a.altar == best->GetEntry())
+                        {
+                            t.altarBossAt = now;
+                            t.altarBossClicks = 1;
+                            t.altarBossKey = key;
+                            ++t.altarBossVisits;
+                        }
+                }
                 if (door)
                 {
                     if (best->GetGoState() == stateBefore && best->GetUInt32Value(GAMEOBJECT_FIELD_FLAGS) == flagsBefore)
@@ -6361,7 +7056,8 @@ bool BotLifeMgr::TryEventGossip(PlayerbotAI* botAI, BotLifeInfo& t, uint32 now, 
                     || (clicksDone && o.type != GAMEOBJECT_TYPE_DOOR && !IsFireOfAkuMai(o.entry))
                     || (used != t.gossipEmpty.end() && (used->second == usedForGood || used->second == t.dungeonBosses))
                     || (seen != t.gossipEmpty.end() && seen->second == t.dungeonBosses)
-                    || OutsideWing(t.dungeonWingArea, t.dungeonWingList, key, o.area))
+                    || OutsideWing(t.dungeonWingArea, t.dungeonWingList, key, o.area)
+                    || WaitsForObject(t, bot->GetMapId(), diffBit, o.entry, eo->second))
                     continue;
                 // a door that its encounter keeps shut cannot be opened by clicking it: the instance script opens it once the bosses
                 // behind it are done (Temple of the Jade Serpent: the door of Liu Flameheart until both wing bosses are dead)
@@ -6378,10 +7074,12 @@ bool BotLifeMgr::TryEventGossip(PlayerbotAI* botAI, BotLifeInfo& t, uint32 now, 
                     }
                     // on another floor it stays a walk target, else the bot flips between two targets
                 }
-                if ((!farGo || d < bestFar) && !behindDoor(o.x, o.y, o.z))
+                if ((!farGo || d < bestFar || t.gossipApproachKey == farKey) && !behindDoor(o.x, o.y, o.z))
                 {
                     farGo = &o;
                     bestFar = d;
+                    if (t.gossipApproachKey == farKey)
+                        break;   // on its way there: two objects at about the same distance took turns
                 }
             }
             if (farGo)
@@ -6391,9 +7089,12 @@ bool BotLifeMgr::TryEventGossip(PlayerbotAI* botAI, BotLifeInfo& t, uint32 now, 
                 {
                     t.gossipApproachKey = key;
                     t.gossipApproachSince = now;
+                    t.gossipApproachTick = now;
                     BL_LOG_INFO("playerbots", "BotLife {}: map {} walks to event object {} ({:.0f} yd away)", bot->GetName(), bot->GetMapId(),
                         farGo->entry, bestFar);
                 }
+                else if (now - t.gossipApproachTick > 10000)
+                    t.gossipApproachSince = now;   // a fight on the way: the time starts again, as in GossipApproachTimedOut
                 else if (now - t.gossipApproachSince > 150000)
                 {
                     BL_LOG_INFO("playerbots", "BotLife {}: map {} gives up walking to event object {}", bot->GetName(), bot->GetMapId(), farGo->entry);
@@ -6401,6 +7102,7 @@ bool BotLifeMgr::TryEventGossip(PlayerbotAI* botAI, BotLifeInfo& t, uint32 now, 
                     t.gossipApproachKey = 0;
                     return true;
                 }
+                t.gossipApproachTick = now;
                 if (!bot->isMoving() || now - t.lastMoveOrder > 2500)
                 {
                     bot->GetMotionMaster()->MovePoint(0, farGo->x, farGo->y, farGo->z, true);
@@ -6476,7 +7178,7 @@ bool BotLifeMgr::TryEventGossip(PlayerbotAI* botAI, BotLifeInfo& t, uint32 now, 
     }
     bot->PlayerTalkClass->ClearMenus();
     t.escortNpc = npc->GetGUID();
-    t.escortUntil = now + 25 * MINUTE * IN_MILLISECONDS;
+    t.escortUntil = now + ESCORT_LIMIT;
     Count(BLC_EVENT_GOSSIP);
     BL_LOG_INFO("playerbots", "BotLife {}: started the event of {} ({}) in map {}", bot->GetName(), npc->GetName(), npc->GetEntry(),
         bot->GetMapId());

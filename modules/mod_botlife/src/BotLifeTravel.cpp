@@ -395,7 +395,7 @@ bool BotLifeMgr::Travel(Player* bot, BotLifeInfo& t, uint32 now)
                     bot->GetName(), bot->GetMapId(), bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ(), t.destX, t.destY, t.destZ,
                     uint32(check.GetPathType()));
             }
-            if (!t.noWaySince)
+            if (!t.noWaySince || now - t.noWayAt > 5000)
                 t.noWaySince = now;
             t.noWayAt = now;
             t.lastMoveOrder = now;

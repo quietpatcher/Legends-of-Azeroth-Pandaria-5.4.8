@@ -27,6 +27,7 @@
 #include "Event.h"
 #include "LastMovementValue.h"
 #include "Playerbots.h"
+#include "WithinAreaTrigger.h"
 #include "WorldSession.h"
 
 bool ReachAreaTriggerAction::Execute(Event event)
@@ -90,11 +91,24 @@ bool AreaTriggerAction::Execute(Event /*event*/)
     uint32 triggerId = movement.lastAreaTrigger;
     movement.lastAreaTrigger = 0;
 
-    if (!sAreaTriggerStore.LookupEntry(triggerId))
+    AreaTriggerEntry const* atEntry = sAreaTriggerStore.LookupEntry(triggerId);
+    if (!atEntry)
         return false;
 
     if (!sObjectMgr->GetAreaTrigger(triggerId))
         return true;
+
+    // the core refuses a trigger the bot is not in: take the last step, from the end of the path into the portal
+    if (bot->IsAlive() && !bot->IsInAreaTrigger(atEntry))
+    {
+        // checked here too: this action can run without its trigger
+        if (!WithinAreaTrigger::IsPointInAreaTriggerZone(atEntry, bot->GetMapId(), bot->GetPositionX(), bot->GetPositionY(),
+                                                         bot->GetPositionZ(), WithinAreaTrigger::LAST_STEP))
+            return false;
+
+        bot->StopMoving();
+        bot->UpdatePosition(atEntry->Pos.X, atEntry->Pos.Y, bot->GetPositionZ(), bot->GetOrientation(), true);
+    }
 
     WorldPacket p(CMSG_AREATRIGGER);
     p << uint32(triggerId);

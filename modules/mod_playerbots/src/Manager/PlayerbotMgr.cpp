@@ -61,6 +61,9 @@
 #include <string_view>
 #include <unordered_map>
 
+// RandomPlayerbotMgr.cpp: opens the way off a racial start map and to the Isle of Thunder
+void PlayerbotPrepareFarTeleport(Player* bot, uint32 destMapId);
+
 
 // #161: ".npcbot addclass" used to randomize and equip the added bot from a detached std::thread, off the
 // world thread. Record the request here and apply it in PlayerbotMgr::OnBotLoginInternal, which runs on the
@@ -642,12 +645,33 @@ void PlayerbotHolder::OnBotLogin(Player* const bot)
         newGroup->AddMember(bot);
     }
 
-    if (master)
+    uint32 accountId = bot->GetSession()->GetAccountId();
+    // AC Bot/PlayerbotMgr.cpp:595-609: an addclass bot more than 3 levels away from its master is re-geared to the
+    // master's level and gear score. Before the teleport: that one takes the bot out of the world, and a hunter would
+    // get its new pet on the map it left.
+    bool addClassBot = sRandomPlayerbotMgr->IsAccountType(accountId, 2);
+    if (addClassBot && master && abs((int)master->GetLevel() - (int)bot->GetLevel()) > 3)
     {
-        bot->TeleportTo(master->GetWorldLocation());
+        uint32 mixedGearScore =
+            PlayerbotAI::GetMixedGearScore(master, true, false, 12) * sPlayerbotAIConfig->autoInitEquipLevelLimitRatio;
+        // work around: distinguish from 0 if no gear
+        if (mixedGearScore == 0)
+            mixedGearScore = 1;
+        BotFactory factory(bot, master->GetLevel(), ITEM_QUALITY_LEGENDARY, mixedGearScore);
+        factory.Randomize(false);
     }
 
-    uint32 accountId = bot->GetSession()->GetAccountId();
+    if (master)
+    {
+        // The core refuses every far teleport off a racial start map below level 30 until its last quest is done, so a called goblin
+        // or worgen would stay there. Only for the characters of the bot accounts: a player's own character keeps its quests.
+        if (sPlayerbotAIConfig->IsInRandomAccountList(bot->GetSession()->GetAccountId()))
+            PlayerbotPrepareFarTeleport(bot, master->GetMapId());
+        if (!bot->TeleportTo(master->GetWorldLocation()))
+            TC_LOG_INFO("playerbots", "Bot %s cannot be brought to its master: teleport from map %u to map %u refused",
+                bot->GetName().c_str(), bot->GetMapId(), master->GetMapId());
+    }
+
     /*bool isRandomAccount = sPlayerbotAIConfig->IsInRandomAccountList(accountId);
 
     if (isRandomAccount && sPlayerbotAIConfig->randomBotFixedLevel)
@@ -660,19 +684,6 @@ void PlayerbotHolder::OnBotLogin(Player* const bot)
     }*/
 
     bot->SaveToDB(false);
-    // AC Bot/PlayerbotMgr.cpp:595-609: an addclass bot more than 3 levels away from its master is re-geared to the
-    // master's level and gear score
-    bool addClassBot = sRandomPlayerbotMgr->IsAccountType(accountId, 2);
-    if (addClassBot && master && abs((int)master->GetLevel() - (int)bot->GetLevel()) > 3)
-    {
-        uint32 mixedGearScore =
-            PlayerbotAI::GetMixedGearScore(master, true, false, 12) * sPlayerbotAIConfig->autoInitEquipLevelLimitRatio;
-        // work around: distinguish from 0 if no gear
-        if (mixedGearScore == 0)
-            mixedGearScore = 1;
-        BotFactory factory(bot, master->GetLevel(), ITEM_QUALITY_LEGENDARY, mixedGearScore);
-        factory.Randomize(false);
-    }
 
     /*if (master && isRandomAccount && master->getLevel() < bot->getLevel())
     {
@@ -1610,46 +1621,54 @@ void PlayerbotMgr::OnPlayerLogin(Player* player)
 
 void PlayerbotMgr::TellError(std::string const botName, std::string const text)
 {
-    std::set<std::string> names = errors[text];
-    if (names.find(botName) == names.end())
-    {
-        names.insert(botName);
-    }
     TC_LOG_DEBUG("playerbots", "TellErro: %s: %s", botName.c_str(), text.c_str());
-    errors[text] = names;
+    std::lock_guard<std::mutex> guard(errorsLock);
+    errors[text].insert(botName);
 }
 
-void PlayerbotMgr::CheckTellErrors(uint32 elapsed)
+void PlayerbotMgr::CheckTellErrors(uint32 /*elapsed*/)
 {
+    // The same bot tells the same thing once per ten seconds: a bot that cannot flee would repeat it at every step
+    static constexpr time_t REPEAT_SECONDS = 10;
+
     time_t now = time(nullptr);
     if ((now - lastErrorTell) < sPlayerbotAIConfig->errorDelay / 1000)
         return;
 
     lastErrorTell = now;
 
-    for (PlayerBotErrorMap::iterator i = errors.begin(); i != errors.end(); ++i)
+    PlayerBotErrorMap fresh;
     {
-        std::string const text = i->first;
-        std::set<std::string> names = i->second;
+        std::lock_guard<std::mutex> guard(errorsLock);
+        fresh.swap(errors);
+    }
 
+    for (auto it = errorsTold.begin(); it != errorsTold.end();)
+        it = now - it->second >= REPEAT_SECONDS ? errorsTold.erase(it) : std::next(it);
+
+    for (auto const& [text, names] : fresh)
+    {
         std::ostringstream out;
         bool first = true;
-        for (std::set<std::string>::iterator j = names.begin(); j != names.end(); ++j)
+        for (std::string const& name : names)
         {
+            if (!errorsTold.emplace(std::make_pair(name, text), now).second)
+                continue;
+
             if (!first)
                 out << ", ";
-            else
-                first = false;
-
-            out << *j;
+            first = false;
+            out << name;
         }
+        if (first)
+            continue;
 
         out << "|cfff00000: " << text;
 
-        //ChatHandler(master->GetSession()).PSendSysMessage(out.str().c_str());
+        // no format string: the text can hold a percent sign
+        if (master && master->GetSession())
+            ChatHandler(master->GetSession()).SendSysMessage(out.str().c_str());
     }
-
-    errors.clear();
 }
 
 void PlayerbotsMgr::AddPlayerbotData(Player* player, bool isBotAI)

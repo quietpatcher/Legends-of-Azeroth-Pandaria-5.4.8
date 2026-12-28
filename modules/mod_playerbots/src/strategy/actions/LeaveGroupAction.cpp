@@ -169,6 +169,7 @@ bool PartyCommandAction::Execute(Event event)
         if (newMaster || bot->InBattleground())
         {
             botAI->SetMaster(newMaster);
+            botAI->EndMasterOrders();   // "passive" and "stay" of the old master end with it
             return false;
         }
     }

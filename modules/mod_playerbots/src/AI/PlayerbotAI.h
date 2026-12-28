@@ -130,26 +130,31 @@ private:
 class BotChatCommand
 {
 public:
-    BotChatCommand(std::string const command, Player* owner = nullptr, uint32 type = CHAT_MSG_WHISPER,
+    BotChatCommand(std::string const command, ObjectGuid owner, uint32 type = CHAT_MSG_WHISPER,
                       time_t time = 0)
-        : command(command), owner(owner), type(type), time(time)
+        : command(command), owner(owner), type(type), time(time), expires((time ? time : ::time(nullptr)) + MAX_WAIT)
     {
     }
     BotChatCommand(BotChatCommand const& other)
-        : command(other.command), owner(other.owner), type(other.type), time(other.time)
+        : command(other.command), owner(other.owner), type(other.type), time(other.time), expires(other.expires)
     {
     }
 
     std::string const& GetCommand() { return command; }
-    Player* GetOwner() { return owner; }
+    ObjectGuid GetOwnerGuid() const { return owner; }
     uint32& GetType() { return type; }
     time_t& GetTime() { return time; }
+    // too old to carry out; the delay of "queue" does not count
+    bool IsExpired(time_t now) const { return now >= expires; }
 
 private:
+    static constexpr time_t MAX_WAIT = 30;  // seconds
+
     std::string const command;
-    Player* owner;
+    ObjectGuid owner;  // not a pointer: the sender can log out while the command waits
     uint32 type;
     time_t time;
+    time_t expires;
 };
 
 class PlayerbotAI : public PlayerbotAIBase
@@ -171,6 +176,12 @@ public:
     /// Set by another module that steers bots part of the time (town visits, professions, flights). Called for every
     /// bot before the engine runs; true means that module handled the bot this tick and the engine waits.
     static bool (*PreUpdateHook)(PlayerbotAI* botAI, uint32 elapsed, bool minimal);
+    // For PreUpdateHook: a chat command is due, or its action has not run yet. The engine needs this update to carry it out.
+    bool HasWaitingChatCommand(bool whisperOnly = false);
+    // ends "passive" and an ordered "stay": the master that gave the order is gone
+    void EndMasterOrders();
+    // ends an ordered "stay" in both strategy sets and forgets its position; a "stay" outside combat only is left alone
+    void EndStayOrder();
     bool AllowActivity(ActivityType activityType = ALL_ACTIVITY, bool checkNow = false);
     bool AllowActive(ActivityType activityType);
     /// Set by another module that steers bots: true for a bot it needs awake while no player is near
@@ -327,10 +338,14 @@ public:
     bool TellError(std::string const text, PlayerbotSecurityLevel securityLevel = PLAYERBOT_SECURITY_ALLOW_ALL);
 private:
     bool _isBotInitializing;
-    // #173: drains chatCommands once per tick (called from UpdateAIInternal).
+    // #173: hands the next of chatCommands to the engine, one per tick (called from UpdateAIInternal).
     void HandleCommands();
+    // adds a command to chatCommands; a full queue drops its oldest one
+    void QueueChatCommand(std::string const& command, Player* fromPlayer, uint32 type, time_t time = 0);
     // #639 (AC Bot/PlayerbotAI.h:618): group-master upkeep, called from UpdateAI before UpdateAIInternal.
     void UpdateAIGroupMaster();
+    // Beyond AC: "passive" and "stay" end as soon as the master can no longer end them (gone, or not in the group any more).
+    void EndOrdersWithoutMaster();
     // #173: the security gate for TellMaster/TellMasterNoFacing/TellError (AC Bot/PlayerbotAI.h:617, private as in AC).
     bool IsTellAllowed(PlayerbotSecurityLevel securityLevel = PLAYERBOT_SECURITY_ALLOW_ALL);
 
@@ -351,6 +366,7 @@ protected:
     std::set<uint32> _lowPriorityQuest;
     ChatHelper chatHelper;
     std::list<BotChatCommand> chatCommands;
+    std::string _lastChatCommand;  // the command the engine got last, until its action has run
     PacketHandlingHelper botOutgoingPacketHandlers;
     PacketHandlingHelper masterIncomingPacketHandlers;
     PacketHandlingHelper masterOutgoingPacketHandlers;

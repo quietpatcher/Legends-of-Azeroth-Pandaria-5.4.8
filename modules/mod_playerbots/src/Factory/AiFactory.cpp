@@ -57,6 +57,13 @@ namespace
 constexpr uint32 SPELL_FROSTFIRE_BOLT = 44614;
 constexpr uint32 SPELL_ICE_SHARDS = 93527;
 
+// AC asks for level 20, where 3.3.5 teaches Cat Form. On 5.4.8 it comes long before that: below 20 a feral druid was a bear, with the
+// strategies of a tank. A talent (thick hide) made the bear on 3.3.5; here guardian is a specialization of its own.
+bool FeralFightsAsCat(Player* player)
+{
+    return (player->GetLevel() >= 20 || player->HasSpell(768) /*cat form*/) && !player->HasAura(16931) /*thick hide*/;
+}
+
 // #817 (AC Bot/Factory/AiFactory.cpp:409-412 + PlayerbotAIConfig.cpp:276-283,1121-1124 IsRestrictedHealerDPSMap).
 // AC reads AiPlayerbot.HealerDPSMapRestriction (code default false, conf.dist ships 1) and the
 // AiPlayerbot.RestrictedHealerDPSMaps list into PlayerbotAIConfig; read here as static locals instead of adding to
@@ -428,7 +435,7 @@ void AiFactory::AddDefaultCombatStrategies(Player* player, PlayerbotAI* const fa
                 engine->addStrategiesNoInit("resto", "cure", "dps assist", "tranquility", nullptr);
             else if (spec == Specializations::SPEC_DRUID_FERAL)
             {
-                if (player->GetLevel() >= 20 && !player->HasAura(16931) /*thick hide*/)
+                if (FeralFightsAsCat(player))
                 {
                     // #163 S8 gap fix (b) (AC parity, AiFactory.cpp:358): cat-form feral gets "cc" too.
                     // #408 (AC parity, Bot/Factory/AiFactory.cpp:358): cat-form feral also gets "aoe"
@@ -697,7 +704,7 @@ void AiFactory::AddDefaultNonCombatStrategies(Player* player, PlayerbotAI* const
         case CLASS_DRUID:
             if (tab == Specializations::SPEC_DRUID_FERAL)
             {
-                if (player->GetLevel() >= 20 && !player->HasAura(16931) /*thick hide*/)
+                if (FeralFightsAsCat(player))
                 {
                     nonCombatEngine->addStrategy("dps assist", false);
                 }

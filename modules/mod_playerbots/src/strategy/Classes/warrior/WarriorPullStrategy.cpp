@@ -23,5 +23,11 @@ std::string WarriorPullStrategy::GetPullActionName() const
     if (botAI->CanCastSpell("heroic throw", target) && botAI->GetAiObjectContext()->GetAction("heroic throw"))
         return "heroic throw";
 
+    // Beyond AC: Heroic Throw comes at level 22 and has a cooldown, and 5.4.8 has no ranged slot, so "shoot" never works
+    // for a warrior and the pull ended after 15 s without a blow. Taunt (level 12, 30 yd) starts the fight as well, as
+    // Provoke does for a monk (MonkPullStrategy).
+    if (botAI->CanCastSpell("taunt", target) && botAI->GetAiObjectContext()->GetAction("taunt"))
+        return "taunt";
+
     return PullStrategy::GetPullActionName();
 }

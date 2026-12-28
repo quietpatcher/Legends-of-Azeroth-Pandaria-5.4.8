@@ -1260,7 +1260,7 @@ bool MovementAction::Move(float angle, float distance)
 }
 
 // just calculates average position of group and runs away from that position
-bool MovementAction::MoveFromGroup(float distance)
+bool MovementAction::MoveFromGroup(float distance, bool anyDirection)
 {
     if (Group* group = bot->GetGroup())
     {
@@ -1269,12 +1269,14 @@ bool MovementAction::MoveFromGroup(float distance)
         float x = 0.0f;
         float y = 0.0f;
         uint32 count = 0;
+        std::vector<Player*> members;
 
         for (GroupReference* gref = group->GetFirstMember(); gref; gref = gref->next())
         {
             Player* player = gref->GetSource();
             if (!player || player == bot || !player->IsAlive() || player->GetMapId() != mapId)
                 continue;
+            members.push_back(player);
             float dist = bot->GetDistance2d(player);
             if (closestDist > dist)
                 closestDist = dist;
@@ -1289,7 +1291,78 @@ bool MovementAction::MoveFromGroup(float distance)
             y /= count;
             // x and y are now average position of the group members
             float angle = bot->GetAngle(x, y) + M_PI;
-            return Move(angle, distance - closestDist);
+            if (!anyDirection)
+                return Move(angle, distance - closestDist);
+
+            // Beyond AC: straight away from the group can end at a wall after a few yards, and the bot stood there. The direction that
+            // brings it far enough and turns off the least, otherwise the shortest walk to a place far enough on any side of the group, also
+            // around a corner or back past the group, otherwise the direction that brings it farthest.
+            if (IsWaitingForLastMove(MovementPriority::MOVEMENT_NORMAL))
+                return false;
+            auto const nearestMember = [&members](float px, float py)
+            {
+                float nearest = FLT_MAX;
+                for (Player* player : members)
+                    nearest = std::min(nearest, player->GetExactDist2d(px, py));
+                return nearest;
+            };
+            float const now = nearestMember(bot->GetPositionX(), bot->GetPositionY());
+            float const wanted = now + distance - closestDist;   // measured between the centers
+            float best = now + 1.0f;
+            float bestX = 0.0f, bestY = 0.0f, bestZ = 0.0f;
+            bool found = false;
+            for (int32 step = 0; step < 16 && best < wanted - 1.0f; ++step)
+            {
+                // 0, 1, -1, 2, -2 ... times 22.5 degrees
+                float const direction = angle + (step % 2 ? 1 : -1) * ((step + 1) / 2) * float(M_PI) / 8.0f;
+                float const length = step ? distance : distance - closestDist;
+                float toX = bot->GetPositionX() + std::cos(direction) * length;
+                float toY = bot->GetPositionY() + std::sin(direction) * length;
+                float toZ = bot->GetMapWaterOrGroundLevel(toX, toY, bot->GetPositionZ());
+                if (toZ == -100000.0f || toZ == -200000.0f)
+                    toZ = bot->GetPositionZ();
+                if (!bot->GetMap()->CheckCollisionAndGetValidCoords(bot, bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ(),
+                    toX, toY, toZ, false))
+                    continue;
+                float const nearest = nearestMember(toX, toY);
+                if (nearest <= best)
+                    continue;
+                best = nearest;
+                bestX = toX;
+                bestY = toY;
+                bestZ = toZ;
+                found = true;
+            }
+            if (best < wanted - 1.0f)
+            {
+                // a long way round can wake a pack in a dungeon
+                float shortest = (bot->GetMap()->IsDungeon() ? 2.0f : 4.0f) * distance;
+                bool reached = false;
+                for (float radius = wanted + 1.0f; !reached && radius < wanted + 7.0f; radius += 5.0f)
+                    for (uint32 step = 0; step < 16; ++step)
+                    {
+                        float const direction = float(step) * float(M_PI) / 8.0f;
+                        PathGenerator path(bot);
+                        path.CalculatePath(x + std::cos(direction) * radius, y + std::sin(direction) * radius, bot->GetPositionZ());
+                        if (!(path.GetPathType() & PATHFIND_NORMAL) || (path.GetPathType() & (PATHFIND_INCOMPLETE | PATHFIND_NOT_USING_PATH)) ||
+                            !PathTypeIsWalkable(path, bot))
+                            continue;
+                        G3D::Vector3 const& end = path.GetActualEndPosition();
+                        float const length = path.getPathLength();
+                        if (length >= shortest || nearestMember(end.x, end.y) < wanted - 1.0f)
+                            continue;
+                        shortest = length;
+                        bestX = end.x;
+                        bestY = end.y;
+                        bestZ = end.z;
+                        found = reached = true;
+                    }
+            }
+            if (found && MoveTo(mapId, bestX, bestY, bestZ))
+                return true;
+            // nowhere better: look again in two seconds, not every tick
+            AI_VALUE(LastMovement&, "last movement").Set(mapId, bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ(),
+                bot->GetOrientation(), 2000.0f, MovementPriority::MOVEMENT_NORMAL);
         }
     }
     return false;
@@ -1731,7 +1804,7 @@ bool MoveFromGroupAction::Execute(Event event)
     float distance = atoi(event.getParam().c_str());
     if (!distance)
         distance = 20.0f; // flee distance from config is too small for this
-    return MoveFromGroup(distance);
+    return MoveFromGroup(distance, true);
 }
 
 bool FleeAction::Execute(Event event)

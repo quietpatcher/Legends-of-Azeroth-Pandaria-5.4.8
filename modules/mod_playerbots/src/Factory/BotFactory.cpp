@@ -246,6 +246,7 @@ static std::set<uint32> const& RandomBotQuestItems()
 static void ClearInventory(Player* bot)
 {
     std::set<uint32> keep;
+    uint32 destroyed = 0;
     auto visit = [&](Item* item)
     {
         uint32 const id = item->GetTemplate()->ItemId;
@@ -255,6 +256,7 @@ static void ClearInventory(Player* bot)
             return;
         }
 
+        ++destroyed;
         bot->DestroyItem(item->GetBagSlot(), item->GetSlot(), true);
     };
 
@@ -267,6 +269,8 @@ static void ClearInventory(Player* bot)
             for (uint32 j = 0; j < pBag->GetBagSize(); ++j)
                 if (Item* pItem = pBag->GetItemByPos(j))
                     visit(pItem);
+
+    TC_LOG_INFO("playerbots", "Bags of bot %s emptied: %u stacks destroyed", bot->GetName().c_str(), destroyed);
 }
 
 // #707: AC PlayerbotFactory::StoreItem (Bot/Factory/PlayerbotFactory.cpp:4789-4797).
@@ -1133,7 +1137,8 @@ void BotFactory::InitPet()
 
     if (!pet)
     {
-        if (bot->GetClass() != CLASS_HUNTER)
+        // Between two maps a pet would be made on the map the bot has left: it stays there, controlled by the bot but not its pet.
+        if (bot->GetClass() != CLASS_HUNTER || !bot->IsInWorld())
             return;
 
         Map* map = bot->GetMap();

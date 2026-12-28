@@ -342,7 +342,18 @@ void TempSummon::UnSummon(uint32 msTime)
     if (IsPet() && !ToPet()->IsTemporary())
     {
         ToPet()->Remove(PET_REMOVE_DISMISS, PET_REMOVE_FLAG_RESET_CURRENT);
-        ASSERT(!IsInWorld());
+        if (IsInWorld())
+        {
+            // Player::RemovePet only removes the pet the owner has now. A pet that is no longer that one has to go as well.
+            Player* petOwner = ToPet()->GetOwner();   // not looked up on the map of the pet: the owner may be on another one
+            TC_LOG_ERROR("entities.pet", "TempSummon::UnSummon: pet %u (guid %u) is not the current pet of its owner %u (pet guid %u), removed",
+                GetEntry(), GetGUID().GetCounter(), GetOwnerGUID().GetCounter(), petOwner ? petOwner->GetPetGUID().GetCounter() : 0);
+            CombatStop();
+            if (petOwner)
+                petOwner->SetMinion(ToPet(), false);
+            AddObjectToRemoveList();
+            ToPet()->m_removed = true;
+        }
         return;
     }
 

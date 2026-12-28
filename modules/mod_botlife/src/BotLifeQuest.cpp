@@ -2359,7 +2359,7 @@ void BotLifeMgr::RecordQuest(uint32 questId, bool success)
 {
     if (!_questLearning || !questId)
         return;
-    PlayerbotsDatabase.Execute(BL_SQL("INSERT INTO botlife_quest_record (quest, fails, wins, ts) VALUES ({}, {}, {}, UNIX_TIMESTAMP()) "
+    BotLifeExecute(BL_SQL("INSERT INTO botlife_quest_record (quest, fails, wins, ts) VALUES ({}, {}, {}, UNIX_TIMESTAMP()) "
         "ON DUPLICATE KEY UPDATE fails = fails + {}, wins = wins + {}, ts = UNIX_TIMESTAMP()",
         questId, success ? 0 : 1, success ? 1 : 0, success ? 0 : 1, success ? 1 : 0));
 }
@@ -4795,7 +4795,7 @@ void BotLifeMgr::AbandonQuest(Player* bot, BotLifeInfo& t, uint32 questId, char 
     }
     // why, per quest - to tell a bot limitation from a quest that is broken on the server
     if (_questLearning && questId)
-        PlayerbotsDatabase.Execute(BL_SQL("INSERT INTO botlife_quest_fail (quest, reason, n, sample, ts) VALUES ({}, '{}', 1, '{} lvl {} map {} {} {} {} phase {}', UNIX_TIMESTAMP()) "
+        BotLifeExecute(BL_SQL("INSERT INTO botlife_quest_fail (quest, reason, n, sample, ts) VALUES ({}, '{}', 1, '{} lvl {} map {} {} {} {} phase {}', UNIX_TIMESTAMP()) "
             "ON DUPLICATE KEY UPDATE n = n + 1, sample = VALUES(sample), ts = VALUES(ts)", questId, reason, bot->GetName(), uint32(bot->GetLevel()),
             bot->GetMapId(), int32(bot->GetPositionX()), int32(bot->GetPositionY()), int32(bot->GetPositionZ()), bot->GetPhaseMask()));
     t.questStarted.erase(questId);

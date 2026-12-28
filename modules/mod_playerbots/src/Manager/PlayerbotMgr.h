@@ -12,6 +12,7 @@
 #include "QueryHolder.h"
 #include "QueryResult.h"
 
+#include <mutex>
 #include <shared_mutex>
 #include <unordered_set>
 #include <vector>
@@ -105,6 +106,8 @@ protected:
 private:
     Player* const master;
     PlayerBotErrorMap errors;
+    std::mutex errorsLock;   // a bot on another map writes from the thread of that map
+    std::map<std::pair<std::string, std::string>, time_t> errorsTold;   // bot and text, when the player last read it
     time_t lastErrorTell;
 };
 

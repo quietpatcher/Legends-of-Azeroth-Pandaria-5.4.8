@@ -60,6 +60,19 @@ void Queue::RemoveExpired()
     removeAndDeleteBaskets(expiredBaskets);
 }
 
+bool Queue::HasChatCommand(std::string const& command) const
+{
+    for (ActionBasket* basket : actions)
+    {
+        std::string const source = basket->getEvent().GetSource();
+        if (!source.empty() && command.compare(0, source.size(), source) == 0 &&
+            (command.size() == source.size() || command[source.size()] == ' '))
+            return true;
+    }
+
+    return false;
+}
+
 // Private helper methods
 void Queue::updateExistingBasket(ActionBasket* existing, ActionBasket* newBasket)
 {

@@ -58,6 +58,9 @@ namespace
     constexpr uint32 LFG_FILL_LEVELS = 3;                 // levels between the player and a bot that fills
     constexpr uint32 LFG_FILL_LEVELS_WIDE = 10;           // when a role stays empty: the finder still checks the dungeon's own level range
     constexpr uint32 LFG_MAX_TRIES = 40;                  // joins tried for one player per round
+    constexpr float LFG_FIGHT_NEAR = 60.0f;               // a fight of the group this near keeps a healer on "stay" from a dead player
+    constexpr uint8 LFG_REZ_FAILS = 5;                    // resurrections in a row that did not start, then a longer pause
+    constexpr uint32 LFG_REZ_PAUSE_MS = 30 * IN_MILLISECONDS;
     constexpr uint32 LFG_REVIVE_MS = 20 * IN_MILLISECONDS;
     constexpr uint32 LFG_OUTSIDE_MS = 20 * IN_MILLISECONDS;
     constexpr uint32 LFG_ALL_DEAD_MS = 60 * IN_MILLISECONDS;
@@ -342,6 +345,17 @@ namespace
         return spellId && bot->HasSpell(spellId) ? spellId : 0;
     }
 
+    // somebody of the group fights close enough to need the healer
+    bool GroupFightsNear(Player* bot, Group* group)
+    {
+        for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
+            if (Player* member = ref->GetSource())
+                if (member->IsInWorld() && member->FindMap() == bot->FindMap() && member->IsAlive() && member->IsInCombat()
+                    && bot->GetExactDist(member) < LFG_FIGHT_NEAR)
+                    return true;
+        return false;
+    }
+
     // a healer walks to the dead player and resurrects; true = this tick is used
     bool HealerResurrectsPlayer(Player* bot, BotLifeInfo& t, Group* group, uint32 now)
     {
@@ -350,6 +364,13 @@ namespace
         uint32 const spellId = ResurrectSpell(bot);
         Player* dead = spellId ? DeadRealMember(group, bot) : nullptr;
         if (!dead || dead->IsRessurectRequested())
+        {
+            t.rezWalk = false;
+            t.rezFails = 0;
+            return false;
+        }
+        // without the mana it does not set out, or the cast fails and it walks to and fro; the engine has the tick and lets it drink
+        if (!BotLifeHasPowerFor(bot, spellId))
         {
             t.rezWalk = false;
             return false;
@@ -370,6 +391,18 @@ namespace
         bot->StopMoving();
         bot->SetFacingToObject(dead);
         bot->CastSpell(dead, spellId, false);
+        if (!bot->HasUnitState(UNIT_STATE_CASTING))
+        {
+            // not started: it waits here for the next try and does not walk back in between, but not for ever
+            t.rezWalk = ++t.rezFails < LFG_REZ_FAILS;
+            if (!t.rezWalk)
+            {
+                t.rezFails = 0;
+                t.nextRezOrder = now + LFG_REZ_PAUSE_MS;
+            }
+            return true;
+        }
+        t.rezFails = 0;
         BL_LOG_INFO("playerbots", "BotLife {}: resurrects {} (spell {}) in map {}", bot->GetName(), dead->GetName(), spellId, bot->GetMapId());
         return true;
     }
@@ -405,6 +438,7 @@ bool BotLifeMgr::CanFillLfg(Player* bot, Player* player)
 {
     if (!bot || !bot->IsInWorld() || !bot->IsAlive() || bot->IsInCombat() || bot->IsBeingTeleported() || bot->IsInFlight()
         || bot->GetTeam() != player->GetTeam() || bot->GetMap()->Instanceable() || bot->InBattleground() || bot->InBattlegroundQueue()
+        || BotLifeLockedInStartZone(bot)
         || std::abs(int32(bot->GetLevel()) - int32(player->GetLevel())) > int32(LFG_FILL_LEVELS_WIDE)
         || IsBanker(bot->GetGUID()) || IsLfgBot(bot->GetGUID()) || WaitingQueue(bot->GetGUID()))
         return false;
@@ -592,6 +626,14 @@ bool BotLifeMgr::LfgMemberUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 now,
     Group* group = bot->GetGroup();
     Map* map = bot->GetMap();
     Player* lead = nullptr;
+    // "flee" and "+passive": such a bot does not fight, so it does not lead and does not walk along with the lead either. A dead one counts
+    // as before, so that it is revived.
+    auto passive = [](Player* member)
+    {
+        PlayerbotAI* memberAI = GET_PLAYERBOT_AI(member);
+        return memberAI && member->IsAlive()
+            && (memberAI->HasStrategy("passive", BOT_STATE_NON_COMBAT) || memberAI->HasStrategy("passive", BOT_STATE_COMBAT));
+    };
     if (_lfgLead && group && group->isLFGGroup() && !t.party && map->IsDungeon() && !map->IsRaid() && !map->IsScenario())
     {
         bool hasReal = false, realTank = false;
@@ -609,18 +651,23 @@ bool BotLifeMgr::LfgMemberUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 now,
                 hasReal = true;
                 realTank = realTank || (group->GetLfgRoles(member->GetGUID()) & lfg::PLAYER_ROLE_TANK);
             }
-            else if (member->IsInWorld() && member->GetMap() == map)
+            else if (member->IsInWorld() && member->GetMap() == map && !passive(member))
                 lower(PlayerBotSpec::IsTank(member, true) ? tank : PlayerBotSpec::IsHeal(member, true) ? healer : other, member);
         }
         if (hasReal && !realTank)
             lead = tank ? tank : other ? other : healer;   // a healer that leads stops healing
     }
-    if (!lead)
+    if (!lead || passive(bot))
     {
-        if (t.lfgMaster)   // out of the dungeon, or the player took the lead
+        // a lead that the player made passive goes on where it was once it may fight again: its state stays, its clocks stand still
+        bool const paused = passive(bot) && t.lfgLeadInstance && t.lfgLeadInstance == bot->GetInstanceId();
+        if (paused)
+            HoldDungeonClocks(bot, t, now);
+        if (t.lfgMaster)   // out of the dungeon, the player took the lead, or the player made the bot passive
         {
             t.lfgMaster = false;
-            t.lfgLeadInstance = 0;
+            if (!paused)
+                t.lfgLeadInstance = 0;
             if (group)   // without a group the playerbots module resets the strategies itself
                 botAI->ChangeStrategy("+follow", BOT_STATE_NON_COMBAT);
         }
@@ -658,6 +705,25 @@ bool BotLifeMgr::LfgMemberUpdate(PlayerbotAI* botAI, BotLifeInfo& t, uint32 now,
         return true;
     }
     t.deadSince = 0;
+
+    // "stay": the bot stands where it is until "follow", the lead as well; the engine has the update. The order puts "stay" in both
+    // strategy sets. When the player releases the spirit it only comes in the one outside combat, and then the group goes on as before.
+    if (botAI->HasStrategy("stay", BOT_STATE_NON_COMBAT) && botAI->HasStrategy("stay", BOT_STATE_COMBAT))
+    {
+        if (lead == bot)
+        {
+            if (t.lfgLeadInstance == bot->GetInstanceId())
+                HoldDungeonClocks(bot, t, now);
+        }
+        // a healer still brings a dead player back: it walks there and casts, then the engine walks it back to where it was told to
+        // stay. During the cast the engine has to wait, that walk would break it off. A fight nearby comes first
+        else if (GroupFightsNear(bot, group))
+            t.rezWalk = false;
+        else if (HealerResurrectsPlayer(bot, t, group, now)
+            || (!bot->IsInCombat() && bot->HasUnitState(UNIT_STATE_CASTING) && PlayerBotSpec::IsHeal(bot, true) && DeadRealMember(group, bot)))
+            steered = true;
+        return true;
+    }
 
     if (lead != bot)
     {

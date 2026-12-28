@@ -54,6 +54,11 @@ void PlayerbotRepository::Load(PlayerbotAI* botAI)
                 botAI->ChangeStrategy(value, BOT_STATE_DEAD);
         } while (result->NextRow());
 
+        // "passive" is an order for now, not a setting: a bot never starts with it (see FormatStrategies)
+        for (BotState state : { BOT_STATE_COMBAT, BOT_STATE_NON_COMBAT })
+            if (botAI->HasStrategy("passive", state))
+                botAI->ChangeStrategy("-passive", state);
+
         botAI->GetAiObjectContext()->Load(values);
     }
 }
@@ -104,7 +109,8 @@ std::string const PlayerbotRepository::FormatStrategies(std::string const /*type
 {
     std::ostringstream out;
     for (std::vector<std::string>::iterator i = strategies.begin(); i != strategies.end(); ++i)
-        out << "+" << (*i).c_str() << ",";
+        if (*i != "passive")  // never stored: nobody may be there to end it at the next login
+            out << "+" << (*i).c_str() << ",";
 
     std::string const res = out.str();
     return res.substr(0, res.size() - 1);
